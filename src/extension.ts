@@ -6,7 +6,8 @@ import { PlayerWebviewPanel } from './webviewPlayer';
 import { LyricsWebviewView } from './webviewLyrics';
 import { startServer, stopServer, getHostPort, registerPlayerManager } from './audioServer';
 import { RemotePlayerClient } from './remoteClient';
-import { Track } from './types';
+import { PlayPreferenceLevel, Track } from './types';
+import { getPreferenceLevels } from './playPreferenceStore';
 
 let playerManager: PlayerManager;
 let musicLibraryProvider: MusicLibraryProvider;
@@ -341,6 +342,83 @@ async function activateHostMode(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(`Folder reloaded: ${path.basename(folderPath)}`);
     });
 
+    type LevelPick = vscode.QuickPickItem & { level: PlayPreferenceLevel };
+
+    const setTrackWeightCmd = vscode.commands.registerCommand('music-radio.setTrackWeight', async (arg: any) => {
+        const track = extractTrack(arg) || playerManager.getCurrentTrack;
+        if (!track) {
+            vscode.window.showWarningMessage('Music Radio: No track selected');
+            return;
+        }
+
+        const items: LevelPick[] = getPreferenceLevels().map(d => ({
+            label: d.label,
+            description: d.level === 'custom' ? 'Enter a positive multiplier' : `${d.multiplier}×`,
+            level: d.level,
+        }));
+        const picked = await vscode.window.showQuickPick(items, {
+            placeHolder: `Random weight for "${track.title || track.fileName}"`,
+        });
+        if (!picked) { return; }
+
+        let customMultiplier: number | undefined;
+        if (picked.level === 'custom') {
+            const input = await vscode.window.showInputBox({
+                prompt: 'Custom random multiplier (e.g. 3, 0.1, 50)',
+                validateInput: value => {
+                    const n = Number(value);
+                    return Number.isFinite(n) && n > 0 ? undefined : 'Enter a positive number';
+                },
+            });
+            if (input === undefined) { return; }
+            customMultiplier = Number(input);
+        }
+
+        playerManager.setTrackPreference(track.filePath, picked.level, customMultiplier);
+        vscode.window.showInformationMessage(`Random weight updated: ${picked.label}`);
+    });
+
+    const raiseTrackWeightCmd = vscode.commands.registerCommand('music-radio.raiseTrackWeight', (arg: any) => {
+        const track = extractTrack(arg) || playerManager.getCurrentTrack;
+        if (track) { playerManager.stepTrackPreference(track.filePath, 1); }
+    });
+
+    const lowerTrackWeightCmd = vscode.commands.registerCommand('music-radio.lowerTrackWeight', (arg: any) => {
+        const track = extractTrack(arg) || playerManager.getCurrentTrack;
+        if (track) { playerManager.stepTrackPreference(track.filePath, -1); }
+    });
+
+    const resetTrackWeightCmd = vscode.commands.registerCommand('music-radio.resetTrackWeight', (arg: any) => {
+        const track = extractTrack(arg) || playerManager.getCurrentTrack;
+        if (track) {
+            playerManager.resetTrackPreference(track.filePath);
+            vscode.window.showInformationMessage('Random weight reset to normal');
+        }
+    });
+
+    const openWeightManagerCmd = vscode.commands.registerCommand('music-radio.openWeightManager', () => {
+        PlayerWebviewPanel.createOrShow(context.extensionUri, playerManager);
+        PlayerWebviewPanel.currentPanel?.showWeightManager();
+    });
+
+    const toggleRandomModeCmd = vscode.commands.registerCommand('music-radio.toggleRandomMode', async () => {
+        await playerManager.toggleRandomMode();
+        vscode.window.showInformationMessage(
+            playerManager.GetRandomMode === 'weighted'
+                ? 'Music Radio: Weighted random enabled'
+                : 'Music Radio: Pure random enabled',
+        );
+    });
+
+    const toggleRecommendationsCmd = vscode.commands.registerCommand('music-radio.toggleRecommendations', async () => {
+        await playerManager.toggleRecommendations();
+        vscode.window.showInformationMessage(
+            playerManager.GetRecommendationsEnabled
+                ? 'Music Radio: Smart recommendation weighting enabled'
+                : 'Music Radio: Smart recommendation weighting disabled',
+        );
+    });
+
     context.subscriptions.push(
         libraryView,
         lyricsView,
@@ -370,6 +448,13 @@ async function activateHostMode(context: vscode.ExtensionContext) {
         copyRelativePathCmd,
         removeFolderCmd,
         reloadFolderCmd,
+        setTrackWeightCmd,
+        raiseTrackWeightCmd,
+        lowerTrackWeightCmd,
+        resetTrackWeightCmd,
+        openWeightManagerCmd,
+        toggleRandomModeCmd,
+        toggleRecommendationsCmd,
         reloadCmd,
     );
 

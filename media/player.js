@@ -6,6 +6,8 @@
     let sortField = 'random';
     let sortAscending = true;
     let randomSortKeys = {};
+    let lastPreferenceRevision = -1;
+    let selectedWeightTrackIds = {};
     let isSeeking = false;
     let isVolumeSeeking = false;
     let lastRenderedTrackCount = 0;
@@ -15,6 +17,7 @@
     let pendingStateUpdate = null;
     let stateUpdateTimer = null;
     let activeContextMenu = null;
+    let activeSubMenu = null;
     let expectedStartTime = 0;
 
     let lastAudioUrl = '';
@@ -1091,6 +1094,39 @@
 
     generateRandomSortKeys();
 
+    function getPreferences() {
+        return state.preferences || { tracks: {}, levels: [], revision: 0, randomMode: 'weighted' };
+    }
+
+    function getTrackWeight(track) {
+        if (!track) return null;
+        var prefs = getPreferences();
+        return prefs.tracks && prefs.tracks[track.id] ? prefs.tracks[track.id] : null;
+    }
+
+    function formatMultiplier(value) {
+        var n = Number(value || 1);
+        if (n === 0) return '0×';
+        if (n < 0.01) return n.toExponential(1) + '×';
+        if (n < 1) return n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + '×';
+        return (n >= 100 ? n.toFixed(0) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')) + '×';
+    }
+
+    function formatProbability(value) {
+        var n = Number(value || 0);
+        if (n <= 0) return '0%';
+        if (n < 0.001) return '<0.1%';
+        return (n * 100).toFixed(n < 0.01 ? 2 : 1) + '%';
+    }
+
+    function getLevelDefinition(level) {
+        var levels = getPreferences().levels || [];
+        for (var i = 0; i < levels.length; i++) {
+            if (levels[i].level === level) return levels[i];
+        }
+        return { level: 'normal', label: 'Normal (same)', multiplier: 1 };
+    }
+
     function formatTime(seconds) {
         if (!seconds || isNaN(seconds)) return '0:00';
         const m = Math.floor(seconds / 60);
@@ -1556,10 +1592,30 @@
     function updatePlayerInfo() {
         const track = state.currentTrack;
 
+        var weightBadge = document.getElementById('currentWeightBadge');
         if (track) {
             trackTitle.textContent = track.title || 'Unknown';
             trackArtist.textContent = track.artist || '-';
             trackAlbum.textContent = track.album || '-';
+
+            var currentWeight = getTrackWeight(track);
+            if (weightBadge) {
+                if (currentWeight) {
+                    var badge = 'Weight ' + formatMultiplier(currentWeight.multiplier);
+                    if (currentWeight.recommendationFactor && currentWeight.recommendationFactor !== 1) {
+                        badge += ' · smart ' + formatMultiplier(currentWeight.recommendationFactor);
+                    }
+                    if (state.randomMode === 'weighted' && currentWeight.effectiveWeight !== currentWeight.multiplier) {
+                        badge += ' · effective ' + formatMultiplier(currentWeight.effectiveWeight);
+                    }
+                    weightBadge.textContent = badge;
+                    weightBadge.className = 'current-weight-badge ' + (currentWeight.level || 'normal');
+                } else {
+                    weightBadge.textContent = 'Weight 1.00×';
+                    weightBadge.className = 'current-weight-badge normal';
+                }
+                weightBadge.style.display = '';
+            }
 
             if (track.albumArt) {
                 albumArt.innerHTML = '<img src="' + track.albumArt + '" alt="album art">';
@@ -1568,6 +1624,7 @@
             }
         } else {
             trackTitle.textContent = 'No track selected';
+            if (weightBadge) { weightBadge.style.display = 'none'; }
             trackArtist.textContent = '-';
             trackAlbum.textContent = '-';
             albumArt.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55C7.79 13 6 14.79 6 17s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>';
@@ -1685,6 +1742,8 @@
         if (items.length !== lastRenderedTrackCount) return true;
         if (currentPlayingId !== lastPlayingTrackId) return true;
         if (currentPlayingState !== lastPlayingState) return true;
+        var prefRevision = getPreferences().revision || 0;
+        if (prefRevision !== lastPreferenceRevision) return true;
 
         return false;
     }
@@ -1727,6 +1786,8 @@
         } else if (currentTab === 'history') {
             items = state.history || [];
         } else if (currentTab === 'folders') {
+            items = state.playlist || [];
+        } else if (currentTab === 'weights') {
             items = state.playlist || [];
         } else {
             items = [];
@@ -1800,6 +1861,12 @@
                     case 'duration':
                         cmp = ((a.duration || 0) - (b.duration || 0));
                         break;
+                    case 'probabilityAsc':
+                        cmp = ((getTrackWeight(a) || {}).probability || 0) - ((getTrackWeight(b) || {}).probability || 0);
+                        break;
+                    case 'probabilityDesc':
+                        cmp = ((getTrackWeight(b) || {}).probability || 0) - ((getTrackWeight(a) || {}).probability || 0);
+                        break;
                     default:
                         cmp = 0;
                 }
@@ -1817,6 +1884,10 @@
             lastRenderedTab = currentTab;
             return;
         }
+        if (currentTab === 'weights') {
+            renderWeightsView();
+            return;
+        }
 
         const items = getFilteredAndSortedItems();
         const currentPlayingId = state.currentTrack ? state.currentTrack.id : '';
@@ -1829,6 +1900,7 @@
         lastRenderedTab = currentTab;
         lastPlayingTrackId = currentPlayingId;
         lastPlayingState = state.isPlaying;
+        lastPreferenceRevision = getPreferences().revision || 0;
 
         if (items.length === 0) {
             var msg, hint;
@@ -1880,6 +1952,11 @@
                 html += '<div class="item-artist">' + metaParts.join(' · ') + '</div>';
             }
             html += '</div>';
+            if (state.randomMode === 'weighted') {
+                var weightView = getTrackWeight(track);
+                var prob = weightView ? formatProbability(weightView.probability) : '0%';
+                html += '<div class="item-probability" title="Chance of being picked next">' + prob + '</div>';
+            }
             if (track.duration > 0) {
                 html += '<div class="item-duration">' + formatTime(track.duration) + '</div>';
             }
@@ -1918,6 +1995,196 @@
                 vscode.postMessage({ command: action, trackId: trackId });
             });
         });
+    }
+
+    function getSelectedWeightTrackIds() {
+        return Object.keys(selectedWeightTrackIds).filter(function (id) { return !!selectedWeightTrackIds[id]; });
+    }
+
+    function renderWeightsView() {
+        var prefs = getPreferences();
+        var levels = (prefs.levels && prefs.levels.length)
+            ? prefs.levels
+            : [{ level: 'normal', label: 'Normal (same)', multiplier: 1 }];
+        var tracks = state.playlist || [];
+        var selectedCount = getSelectedWeightTrackIds().length;
+        var mode = state.randomMode || 'weighted';
+
+        var levelOptions = '';
+        levels.forEach(function (def) {
+            levelOptions += '<option value="' + escapeHtml(def.level) + '">' + escapeHtml(def.label) + ' · ' + formatMultiplier(def.multiplier) + '</option>';
+        });
+
+        var html = '<div class="weight-manager">';
+        html += '<div class="weight-toolbar">';
+        html += '<div class="weight-toolbar-row">';
+        html += '<label for="weightRandomMode">Random mode</label>';
+        html += '<select id="weightRandomMode"><option value="weighted"' + (mode === 'weighted' ? ' selected' : '') + '>Weighted</option><option value="uniform"' + (mode === 'uniform' ? ' selected' : '') + '>Pure random</option></select>';
+        html += '<label class="weight-check"><input type="checkbox" id="recommendationsToggle"' + (state.recommendationsEnabled ? ' checked' : '') + '> Smart recommendations</label>';
+        html += '</div>';
+        html += '<div class="weight-toolbar-row">';
+        html += '<select id="weightBulkLevel">' + levelOptions + '</select>';
+        html += '<button class="weight-btn" id="weightBulkApply">Apply to selected (' + selectedCount + ')</button>';
+        html += '<button class="weight-btn" id="weightBulkRaise">Raise</button>';
+        html += '<button class="weight-btn" id="weightBulkLower">Lower</button>';
+        html += '<button class="weight-btn" id="weightResetSelected">Reset selected</button>';
+        html += '</div>';
+        html += '<div class="weight-toolbar-row">';
+        html += '<button class="weight-btn" id="weightPurge">Purge stale</button>';
+        html += '<button class="weight-btn" id="weightExport">Export JSON</button>';
+        html += '<button class="weight-btn" id="weightImport">Import JSON</button>';
+        html += '<button class="weight-btn danger" id="weightClearAll">Clear all</button>';
+        html += '</div>';
+        html += '<div class="weight-summary">' + tracks.length + ' tracks · total next-track weight ' + (prefs.totalWeight || 0).toFixed(3) + ' · manual rules ' + ((prefs.orphans && prefs.orphans.length) || 0) + ' stale</div>';
+        html += '</div>';
+
+        html += '<div class="weight-table">';
+        html += '<div class="weight-row weight-row-header"><input type="checkbox" id="weightSelectAll"><span>Track</span><span>Level</span><span>Multiplier</span><span>Next chance</span><span>Smart</span><span>Actions</span></div>';
+        tracks.forEach(function (track) {
+            var view = getTrackWeight(track) || { level: 'normal', multiplier: 1, probability: 0, recommendationFactor: 1, manual: false };
+            var selected = !!selectedWeightTrackIds[track.id];
+            var selectedAttr = selected ? ' checked' : '';
+            html += '<div class="weight-row" data-track-id="' + escapeHtml(track.id) + '">';
+            html += '<input type="checkbox" class="weight-select" data-track-id="' + escapeHtml(track.id) + '"' + selectedAttr + '>';
+            html += '<div class="weight-track"><div class="weight-track-title">' + escapeHtml(track.title || track.fileName) + '</div><div class="weight-track-artist">' + escapeHtml(track.artist || '') + '</div></div>';
+            html += '<select class="weight-level" data-track-id="' + escapeHtml(track.id) + '">';
+            levels.forEach(function (def) {
+                html += '<option value="' + escapeHtml(def.level) + '"' + (def.level === view.level ? ' selected' : '') + '>' + escapeHtml(def.label) + '</option>';
+            });
+            html += '</select>';
+            html += '<input class="weight-custom" type="number" min="0.0001" step="0.1" value="' + Number(view.multiplier || 1) + '"' + (view.level === 'custom' ? '' : ' disabled') + '>';
+            html += '<span class="weight-probability">' + (mode === 'weighted' ? formatProbability(view.probability) : 'uniform') + '</span>';
+            html += '<span class="weight-smart">' + (view.manual ? 'locked' : formatMultiplier(view.recommendationFactor)) + '</span>';
+            html += '<span class="weight-actions">';
+            html += '<button class="weight-icon-btn" data-weight-action="raise" title="Raise">▲</button>';
+            html += '<button class="weight-icon-btn" data-weight-action="lower" title="Lower">▼</button>';
+            html += '<button class="weight-icon-btn" data-weight-action="reset" title="Reset">↺</button>';
+            html += '</span>';
+            html += '</div>';
+        });
+        html += '</div>';
+        html += '</div>';
+
+        playlist.innerHTML = html;
+        lastRenderedTrackCount = tracks.length;
+        lastRenderedTab = currentTab;
+        lastPlayingTrackId = state.currentTrack ? state.currentTrack.id : '';
+        lastPlayingState = state.isPlaying;
+        lastPreferenceRevision = prefs.revision || 0;
+
+        var modeSelect = document.getElementById('weightRandomMode');
+        if (modeSelect) {
+            modeSelect.addEventListener('change', function () {
+                vscode.postMessage({ command: 'setRandomMode', mode: modeSelect.value });
+            });
+        }
+
+        var recToggle = document.getElementById('recommendationsToggle');
+        if (recToggle) {
+            recToggle.addEventListener('change', function () {
+                vscode.postMessage({ command: 'setRecommendationsEnabled', enabled: !!recToggle.checked });
+            });
+        }
+
+        var selectAll = document.getElementById('weightSelectAll');
+        if (selectAll) {
+            selectAll.addEventListener('change', function () {
+                tracks.forEach(function (track) { selectedWeightTrackIds[track.id] = !!selectAll.checked; });
+                renderWeightsView();
+            });
+        }
+
+        playlist.querySelectorAll('.weight-select').forEach(function (el) {
+            el.addEventListener('change', function () {
+                selectedWeightTrackIds[el.dataset.trackId] = !!el.checked;
+                renderWeightsView();
+            });
+        });
+
+        playlist.querySelectorAll('.weight-level').forEach(function (el) {
+            el.addEventListener('change', function () {
+                var row = el.closest('.weight-row');
+                var custom = row ? row.querySelector('.weight-custom') : null;
+                var customValue = custom ? Number(custom.value) : 1;
+                vscode.postMessage({
+                    command: 'setTrackPreference',
+                    trackId: el.dataset.trackId,
+                    level: el.value,
+                    customMultiplier: el.value === 'custom' ? customValue : undefined,
+                });
+                if (custom) { custom.disabled = el.value !== 'custom'; }
+            });
+        });
+
+        playlist.querySelectorAll('.weight-custom').forEach(function (el) {
+            el.addEventListener('change', function () {
+                if (Number(el.value) > 0) {
+                    vscode.postMessage({ command: 'setTrackPreference', trackId: el.dataset.trackId, level: 'custom', customMultiplier: Number(el.value) });
+                }
+            });
+        });
+
+        playlist.querySelectorAll('.weight-icon-btn').forEach(function (el) {
+            el.addEventListener('click', function () {
+                var action = el.dataset.weightAction;
+                var trackId = el.closest('.weight-row') ? el.closest('.weight-row').dataset.trackId : '';
+                if (!trackId) { return; }
+                if (action === 'raise' || action === 'lower') {
+                    vscode.postMessage({ command: 'stepTrackPreference', trackId: trackId, direction: action === 'raise' ? 1 : -1 });
+                } else if (action === 'reset') {
+                    vscode.postMessage({ command: 'resetTrackPreference', trackId: trackId });
+                }
+            });
+        });
+
+        var bulkApply = document.getElementById('weightBulkApply');
+        if (bulkApply) {
+            bulkApply.addEventListener('click', function () {
+                var ids = getSelectedWeightTrackIds();
+                var levelSelect = document.getElementById('weightBulkLevel');
+                if (ids.length === 0 || !levelSelect) { return; }
+                vscode.postMessage({ command: 'setTrackPreferences', trackIds: ids, level: levelSelect.value });
+                selectedWeightTrackIds = {};
+            });
+        }
+
+        ['raise', 'lower'].forEach(function (direction) {
+            var btn = document.getElementById(direction === 'raise' ? 'weightBulkRaise' : 'weightBulkLower');
+            if (!btn) { return; }
+            btn.addEventListener('click', function () {
+                getSelectedWeightTrackIds().forEach(function (id) {
+                    vscode.postMessage({ command: 'stepTrackPreference', trackId: id, direction: direction === 'raise' ? 1 : -1 });
+                });
+            });
+        });
+
+        var resetSelected = document.getElementById('weightResetSelected');
+        if (resetSelected) {
+            resetSelected.addEventListener('click', function () {
+                getSelectedWeightTrackIds().forEach(function (id) {
+                    vscode.postMessage({ command: 'resetTrackPreference', trackId: id });
+                });
+                selectedWeightTrackIds = {};
+            });
+        }
+
+        var purgeBtn = document.getElementById('weightPurge');
+        if (purgeBtn) { purgeBtn.addEventListener('click', function () { vscode.postMessage({ command: 'purgeStalePreferences' }); }); }
+
+        var exportBtn = document.getElementById('weightExport');
+        if (exportBtn) { exportBtn.addEventListener('click', function () { vscode.postMessage({ command: 'exportPreferences' }); }); }
+
+        var importBtn = document.getElementById('weightImport');
+        if (importBtn) { importBtn.addEventListener('click', function () { vscode.postMessage({ command: 'importPreferences' }); }); }
+
+        var clearBtn = document.getElementById('weightClearAll');
+        if (clearBtn) {
+            clearBtn.addEventListener('click', function () {
+                if (window.confirm('Clear all random weight preferences? This cannot be undone.')) {
+                    vscode.postMessage({ command: 'clearAllPreferences' });
+                }
+            });
+        }
     }
 
     function renderFoldersView() {
@@ -2048,11 +2315,59 @@
             || (state.history || []).find(function (t) { return t.id === trackId; });
     }
 
+    function closeSubMenu() {
+        if (activeSubMenu) {
+            activeSubMenu.remove();
+            activeSubMenu = null;
+        }
+    }
+
     function closeContextMenu() {
+        closeSubMenu();
         if (activeContextMenu) {
             activeContextMenu.remove();
             activeContextMenu = null;
         }
+    }
+
+    function showSubMenu(parent, items) {
+        closeSubMenu();
+        var sub = document.createElement('div');
+        sub.className = 'context-menu weight-submenu';
+        items.forEach(function (item) {
+            var el = document.createElement('div');
+            el.className = 'context-menu-item';
+            el.innerHTML = '<span>' + escapeHtml(item.label) + '</span>';
+            el.addEventListener('click', function () { closeContextMenu(); item.action(); });
+            sub.appendChild(el);
+        });
+        document.body.appendChild(sub);
+        activeSubMenu = sub;
+        var rect = parent.getBoundingClientRect();
+        var subRect = sub.getBoundingClientRect();
+        var left = rect.right + 2;
+        if (left + subRect.width > window.innerWidth) { left = rect.left - subRect.width - 2; }
+        var top = Math.min(rect.top, window.innerHeight - subRect.height - 4);
+        sub.style.left = Math.max(4, left) + 'px';
+        sub.style.top = Math.max(4, top) + 'px';
+        sub.addEventListener('mouseleave', closeSubMenu);
+    }
+
+    function getWeightMenuItems(track) {
+        var prefs = getPreferences();
+        var levels = (prefs.levels && prefs.levels.length)
+            ? prefs.levels
+            : [{ level: 'normal', label: 'Normal (same)', multiplier: 1 }];
+        var current = getTrackWeight(track);
+        return levels.map(function (def) {
+            var marker = current && current.level === def.level ? '✓ ' : '';
+            return {
+                label: marker + def.label + ' · ' + formatMultiplier(def.multiplier),
+                action: function () {
+                    vscode.postMessage({ command: 'setTrackPreference', trackId: track.id, level: def.level });
+                },
+            };
+        });
     }
 
     function showContextMenu(x, y, track, source, renderedIndex) {
@@ -2066,28 +2381,33 @@
         var removeIcon = '<svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>';
         var revealIcon = '<svg viewBox="0 0 24 24"><path d="M20 6h-8l-2-2H4c-1.1 0-1.5.7-1.5 1.5l-.01 11c0 .83.67 1.5 1.5 1.5h16c.83 0 1.5-.67 1.5-1.5v-9c0-.83-.67-1.5-1.5-1.5zm0 11H4V8h16v9z"/></svg>';
         var copyIcon = '<svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>';
+        var weightIcon = '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.8H20l-4.8 3.5 1.8 5.7-4.9-3.6-4.9 3.6 1.8-5.7L4 8.8h6.1L12 3z"/></svg>';
 
         var menuItems = [];
-        menuItems.push({ label: 'Play', icon: playIcon, action: function () { vscode.postMessage({ command: 'playTrack', trackId: track.id }); } });
-        if (source === 'queue') {
-            menuItems.push({ label: 'Move to Top', icon: playNextIcon, action: function () { vscode.postMessage({ command: 'playNext', trackId: track.id }); } });
-            menuItems.push({ label: 'Remove from Queue', icon: removeIcon, action: function () {
-                var idx = (state.queue || []).findIndex(function (t) { return t.id === track.id; });
-                if (idx >= 0) vscode.postMessage({ command: 'removeFromQueue', index: idx });
-            }});
-        } else {
-            menuItems.push({ label: 'Play Next', icon: playNextIcon, action: function () { vscode.postMessage({ command: 'playNext', trackId: track.id }); } });
-            menuItems.push({ label: 'Add to Queue', icon: addToQueueIcon, action: function () { vscode.postMessage({ command: 'addToQueue', trackId: track.id }); } });
-            if (source === 'history') {
-                menuItems.push({ label: 'Remove from History', icon: removeIcon, action: function () {
-                    if (renderedIndex !== undefined && renderedIndex >= 0) {
-                        var historyIndex = renderedIndex;
-                        if (!sortAscending) historyIndex = (state.history || []).length - 1 - renderedIndex;
-                        vscode.postMessage({ command: 'removeFromHistory', index: historyIndex });
-                    }
+        if (source !== 'nowPlaying') {
+            menuItems.push({ label: 'Play', icon: playIcon, action: function () { vscode.postMessage({ command: 'playTrack', trackId: track.id }); } });
+            if (source === 'queue') {
+                menuItems.push({ label: 'Move to Top', icon: playNextIcon, action: function () { vscode.postMessage({ command: 'playNext', trackId: track.id }); } });
+                menuItems.push({ label: 'Remove from Queue', icon: removeIcon, action: function () {
+                    var idx = (state.queue || []).findIndex(function (t) { return t.id === track.id; });
+                    if (idx >= 0) vscode.postMessage({ command: 'removeFromQueue', index: idx });
                 }});
+            } else {
+                menuItems.push({ label: 'Play Next', icon: playNextIcon, action: function () { vscode.postMessage({ command: 'playNext', trackId: track.id }); } });
+                menuItems.push({ label: 'Add to Queue', icon: addToQueueIcon, action: function () { vscode.postMessage({ command: 'addToQueue', trackId: track.id }); } });
+                if (source === 'history') {
+                    menuItems.push({ label: 'Remove from History', icon: removeIcon, action: function () {
+                        if (renderedIndex !== undefined && renderedIndex >= 0) {
+                            var historyIndex = renderedIndex;
+                            if (!sortAscending) historyIndex = (state.history || []).length - 1 - renderedIndex;
+                            vscode.postMessage({ command: 'removeFromHistory', index: historyIndex });
+                        }
+                    }});
+                }
             }
+            menuItems.push({ separator: true });
         }
+        menuItems.push({ label: 'Random weight', icon: weightIcon, submenu: getWeightMenuItems(track) });
         menuItems.push({ separator: true });
         menuItems.push({ label: 'Reveal in File Explorer', icon: revealIcon, action: function () { vscode.postMessage({ command: 'revealInExplorer', trackId: track.id }); } });
         menuItems.push({ label: 'Copy Absolute Path', icon: copyIcon, action: function () { vscode.postMessage({ command: 'copyAbsolutePath', trackId: track.id }); } });
@@ -2102,8 +2422,17 @@
             }
             var el = document.createElement('div');
             el.className = 'context-menu-item';
-            el.innerHTML = item.icon + '<span>' + escapeHtml(item.label) + '</span>';
-            el.addEventListener('click', function () { closeContextMenu(); item.action(); });
+            el.innerHTML = item.icon + '<span>' + escapeHtml(item.label) + '</span>' + (item.submenu ? '<span class="submenu-arrow">›</span>' : '');
+            if (item.submenu) {
+                el.addEventListener('mouseenter', function () { showSubMenu(el, item.submenu); });
+                el.addEventListener('mouseleave', function () {
+                    setTimeout(function () {
+                        if (activeSubMenu && !activeSubMenu.matches(':hover')) { closeSubMenu(); }
+                    }, 120);
+                });
+            } else {
+                el.addEventListener('click', function () { closeContextMenu(); item.action(); });
+            }
             menu.appendChild(el);
         });
 
@@ -2715,6 +3044,15 @@
 
     window.addEventListener('message', function (event) {
         var message = event.data;
+        if (message.command === 'openWeightManager') {
+            document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
+            var weightsTab = document.querySelector('.tab[data-tab="weights"]');
+            if (weightsTab) { weightsTab.classList.add('active'); }
+            currentTab = 'weights';
+            lastRenderedTab = '';
+            renderPlaylist();
+            return;
+        }
         if (message.command === 'stateUpdate') {
             pendingStateUpdate = message;
             if (!stateUpdateTimer) {
@@ -2904,32 +3242,9 @@
             e.preventDefault();
             e.stopPropagation();
             var track = state.currentTrack;
-            if (!track) return;
-            var menu = document.createElement('div');
-            menu.className = 'context-menu';
-            var revealIcon = '<svg viewBox="0 0 24 24"><path d="M20 6h-8l-2-2H4c-1.1 0-1.5.7-1.5 1.5l-.01 11c0 .83.67 1.5 1.5 1.5h16c.83 0 1.5-.67 1.5-1.5v-9c0-.83-.67-1.5-1.5-1.5zm0 11H4V8h16v9z"/></svg>';
-            var copyIcon = '<svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>';
-            var menuItems = [
-                { label: 'Reveal in File Explorer', icon: revealIcon, action: function () { vscode.postMessage({ command: 'revealInExplorer', trackId: track.id }); } },
-                { label: 'Copy Absolute Path', icon: copyIcon, action: function () { vscode.postMessage({ command: 'copyAbsolutePath', trackId: track.id }); } },
-                { label: 'Copy Relative Path', icon: copyIcon, action: function () { vscode.postMessage({ command: 'copyRelativePath', trackId: track.id }); } },
-            ];
-            menuItems.forEach(function (item) {
-                var el = document.createElement('div');
-                el.className = 'context-menu-item';
-                el.innerHTML = item.icon + '<span>' + escapeHtml(item.label) + '</span>';
-                el.addEventListener('click', function () { closeContextMenu(); item.action(); });
-                menu.appendChild(el);
-            });
-            document.body.appendChild(menu);
-            closeContextMenu();
-            activeContextMenu = menu;
-            var menuRect = menu.getBoundingClientRect();
-            var finalX = e.clientX, finalY = e.clientY;
-            if (finalX + menuRect.width > window.innerWidth) finalX = window.innerWidth - menuRect.width - 4;
-            if (finalY + menuRect.height > window.innerHeight) finalY = window.innerHeight - menuRect.height - 4;
-            menu.style.left = finalX + 'px';
-            menu.style.top = finalY + 'px';
+            if (track) {
+                showContextMenu(e.clientX, e.clientY, track, 'nowPlaying');
+            }
         });
     }
 

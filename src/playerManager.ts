@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
-import { Track, RepeatMode, Lyrics } from './types';
+import { Track, RepeatMode, Lyrics, RandomMode, PlayPreferenceLevel, PlayPreferenceSnapshot } from './types';
 import { readMetadataAndLyrics } from './metadataReader';
 import { scanDirectory } from './musicScanner';
 import { createAudioUrl } from './audioServer';
+import { PlayPreferenceStore, stepPreferenceLevel } from './playPreferenceStore';
 
 type PlayerEventType = 'trackChange' | 'stateChange' | 'timeUpdate' | 'playlistChange' | 'lyricsUpdate' | 'seek' | 'volumeChange';
 
@@ -35,6 +36,9 @@ export class PlayerManager {
     private volume = 80;
     private shuffle = false;
     private repeat: RepeatMode = 'none';
+    private randomMode: RandomMode = 'weighted';
+    private recommendationsEnabled = false;
+    private readonly _preferences: PlayPreferenceStore;
     private playlist: Track[] = [];
     private queue: Track[] = [];
     private history: Track[] = [];
@@ -69,9 +73,12 @@ export class PlayerManager {
         this.volume = config.get<number>('volume', 80);
         this.shuffle = config.get<boolean>('shuffle', false);
         this.repeat = config.get<RepeatMode>('repeat', 'none');
+        this.randomMode = config.get<RandomMode>('randomMode', 'weighted');
+        this.recommendationsEnabled = config.get<boolean>('recommendationsEnabled', false);
         this.supportedFormats = config.get<string[]>('supportedFormats', ['mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'wma', 'opus']);
         this.musicFolders = config.get<string[]>('musicFolders', []);
         this._tunerState = context.globalState.get('tunerState', null);
+        this._preferences = new PlayPreferenceStore(context);
         this._startSaveTimer();
     }
 
@@ -88,6 +95,86 @@ export class PlayerManager {
     get GetMusicFolders(): string[] { return [...this.musicFolders]; }
     get GetCurrentTrackIndex(): number { return this.currentTrackIndex; }
     get GetAudioUrl(): string { return this.audioUrl; }
+    get GetRandomMode(): RandomMode { return this.randomMode; }
+    get GetRecommendationsEnabled(): boolean { return this.recommendationsEnabled; }
+    get GetPreferences(): PlayPreferenceStore { return this._preferences; }
+
+    getPreferenceSnapshot(): PlayPreferenceSnapshot {
+        return this._preferences.buildSnapshot(
+            this.playlist,
+            this.currentTrack?.filePath,
+            this.randomMode,
+            this.recommendationsEnabled,
+        );
+    }
+
+    async setRandomMode(mode: RandomMode): Promise<void> {
+        if (mode === this.randomMode) { return; }
+        this.randomMode = mode;
+        await vscode.workspace.getConfiguration('music-radio').update('randomMode', mode, true);
+        this._onDidChange.fire('stateChange');
+    }
+
+    async toggleRandomMode(): Promise<void> {
+        await this.setRandomMode(this.randomMode === 'weighted' ? 'uniform' : 'weighted');
+    }
+
+    async setRecommendationsEnabled(enabled: boolean): Promise<void> {
+        if (enabled === this.recommendationsEnabled) { return; }
+        this.recommendationsEnabled = enabled;
+        await vscode.workspace.getConfiguration('music-radio').update('recommendationsEnabled', enabled, true);
+        this._onDidChange.fire('stateChange');
+    }
+
+    async toggleRecommendations(): Promise<void> {
+        await this.setRecommendationsEnabled(!this.recommendationsEnabled);
+    }
+
+    setTrackPreference(filePath: string, level: PlayPreferenceLevel, customMultiplier?: number): void {
+        this._preferences.setLevel(filePath, level, customMultiplier);
+        this._onDidChange.fire('stateChange');
+    }
+
+    setTrackPreferences(filePaths: string[], level: PlayPreferenceLevel, customMultiplier?: number): void {
+        this._preferences.setLevels(filePaths, level, customMultiplier);
+        this._onDidChange.fire('stateChange');
+    }
+
+    stepTrackPreference(filePath: string, direction: 1 | -1): void {
+        const current = this._preferences.getRule(filePath)?.level || 'normal';
+        this._preferences.setLevel(filePath, stepPreferenceLevel(current, direction));
+        this._onDidChange.fire('stateChange');
+    }
+
+    resetTrackPreference(filePath: string): void {
+        this._preferences.reset(filePath);
+        this._onDidChange.fire('stateChange');
+    }
+
+    clearAllPreferences(): void {
+        this._preferences.clearAll();
+        this._onDidChange.fire('stateChange');
+    }
+
+    importPreferences(json: string): number {
+        const count = this._preferences.importJson(json);
+        this._onDidChange.fire('stateChange');
+        return count;
+    }
+
+    exportPreferences(): string {
+        return this._preferences.exportJson();
+    }
+
+    refreshPreferenceState(): void {
+        this._onDidChange.fire('stateChange');
+    }
+
+    purgeStalePreferences(): number {
+        const removed = this._preferences.purgeStale(this.playlist);
+        if (removed > 0) { this._onDidChange.fire('stateChange'); }
+        return removed;
+    }
 
     async addMusicFolder(folderPath: string): Promise<void> {
         if (!this.musicFolders.includes(folderPath)) {
@@ -234,6 +321,7 @@ export class PlayerManager {
         }
 
         this.currentTrack = track;
+        this._preferences.recordSignal(track.filePath, 'play');
         this.isPlaying = true;
         this.currentTime = 0;
         this._lastTimeUpdateTime = Date.now();
@@ -414,7 +502,14 @@ export class PlayerManager {
         this._onDidChange.fire('playlistChange');
     }
 
-    async next(): Promise<void> {
+    async next(fromTrackEnd = false): Promise<void> {
+        if (!fromTrackEnd && this.currentTrack && this.currentTime > 0) {
+            const duration = this.getEffectiveDuration();
+            if (duration <= 0 || this.currentTime < duration * 0.8) {
+                this._preferences.recordSignal(this.currentTrack.filePath, 'skip');
+            }
+        }
+
         if (this.queue.length > 0) {
             const nextTrack = this.queue.shift()!;
             await this.playTrack(nextTrack);
@@ -430,11 +525,7 @@ export class PlayerManager {
         }
 
         if (this.shuffle) {
-            let nextIdx: number;
-            do {
-                nextIdx = Math.floor(Math.random() * this.playlist.length);
-            } while (nextIdx === this.currentTrackIndex && this.playlist.length > 1);
-            this.currentTrackIndex = nextIdx;
+            this.currentTrackIndex = this._pickRandomIndex();
         } else {
             this.currentTrackIndex++;
             if (this.currentTrackIndex >= this.playlist.length) {
@@ -470,11 +561,7 @@ export class PlayerManager {
                 return;
             }
 
-            let prevIdx: number;
-            do {
-                prevIdx = Math.floor(Math.random() * this.playlist.length);
-            } while (prevIdx === this.currentTrackIndex && this.playlist.length > 1);
-            this.currentTrackIndex = prevIdx;
+            this.currentTrackIndex = this._pickRandomIndex();
         } else {
             this.currentTrackIndex--;
             if (this.currentTrackIndex < 0) {
@@ -503,6 +590,9 @@ export class PlayerManager {
         }
         this._processingTrackEnd = true;
         this._lastTrackEndTime = now;
+        if (this.currentTrack) {
+            this._preferences.recordSignal(this.currentTrack.filePath, 'complete');
+        }
         this._stopTrackEndTimer();
         try {
             if (this.repeat === 'one') {
@@ -524,7 +614,7 @@ export class PlayerManager {
                 return;
             }
 
-            await this.next();
+            await this.next(true);
 
             if (!this.isPlaying && this.repeat === 'all' && this.playlist.length > 0) {
                 this.isPlaying = true;
@@ -549,6 +639,9 @@ export class PlayerManager {
             volume: this.volume,
             shuffle: this.shuffle,
             repeat: this.repeat,
+            randomMode: this.randomMode,
+            recommendationsEnabled: this.recommendationsEnabled,
+            preferences: this.getPreferenceSnapshot(),
             playlist: this.playlist,
             queue: this.queue,
             history: this.history,
@@ -669,6 +762,15 @@ export class PlayerManager {
     private _cleanExpiredShuffleHistory(): void {
         const now = Date.now();
         this.shuffleHistory = this.shuffleHistory.filter(e => now - e.timestamp < SHUFFLE_HISTORY_TTL);
+    }
+
+    private _pickRandomIndex(): number {
+        return this._preferences.pickWeightedIndex(
+            this.playlist,
+            this.currentTrack?.filePath,
+            this.randomMode,
+            this.recommendationsEnabled,
+        );
     }
 
     getEstimatedCurrentTime(): number {
@@ -824,5 +926,6 @@ export class PlayerManager {
         this.savePlaybackState();
         this._stopSaveTimer();
         this._stopTrackEndTimer();
+        this._preferences.dispose();
     }
 }

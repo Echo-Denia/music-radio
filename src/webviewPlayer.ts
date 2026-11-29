@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as fs from 'fs';
+import * as os from 'os';
 import { PlayerManager } from './playerManager';
-import { Track } from './types';
+import { PlayPreferenceLevel, RandomMode, Track } from './types';
 import { getServerPort } from './audioServer';
 import { writeMetadata } from './metadataReader';
 
@@ -287,6 +289,88 @@ export class PlayerWebviewPanel {
                 vscode.commands.executeCommand('music-radio.reload');
                 break;
             }
+            case 'setTrackPreference': {
+                const wTrack = this.findTrackById(message.trackId);
+                if (wTrack) {
+                    this.playerManager.setTrackPreference(
+                        wTrack.filePath,
+                        message.level as PlayPreferenceLevel,
+                        message.customMultiplier,
+                    );
+                }
+                break;
+            }
+            case 'setTrackPreferences': {
+                const paths = (message.trackIds || [])
+                    .map((id: string) => this.findTrackById(id)?.filePath)
+                    .filter((p: string | undefined): p is string => !!p);
+                if (paths.length > 0) {
+                    this.playerManager.setTrackPreferences(paths, message.level as PlayPreferenceLevel, message.customMultiplier);
+                    vscode.window.showInformationMessage(`Updated ${paths.length} track weight(s)`);
+                }
+                break;
+            }
+            case 'stepTrackPreference': {
+                const sTrack = this.findTrackById(message.trackId);
+                if (sTrack) {
+                    this.playerManager.stepTrackPreference(sTrack.filePath, message.direction === -1 ? -1 : 1);
+                }
+                break;
+            }
+            case 'resetTrackPreference': {
+                const rTrack = this.findTrackById(message.trackId);
+                if (rTrack) {
+                    this.playerManager.resetTrackPreference(rTrack.filePath);
+                }
+                break;
+            }
+            case 'clearAllPreferences': {
+                this.playerManager.clearAllPreferences();
+                vscode.window.showInformationMessage('All random weight preferences cleared');
+                break;
+            }
+            case 'purgeStalePreferences': {
+                const removed = this.playerManager.purgeStalePreferences();
+                vscode.window.showInformationMessage(`Removed ${removed} stale random weight rule(s)`);
+                break;
+            }
+            case 'setRandomMode': {
+                await this.playerManager.setRandomMode(message.mode as RandomMode);
+                break;
+            }
+            case 'setRecommendationsEnabled': {
+                await this.playerManager.setRecommendationsEnabled(!!message.enabled);
+                break;
+            }
+            case 'exportPreferences': {
+                const uri = await vscode.window.showSaveDialog({
+                    defaultUri: vscode.Uri.file(path.join(os.homedir(), 'music-radio-weights.json')),
+                    filters: { 'JSON': ['json'] },
+                });
+                if (uri) {
+                    fs.writeFileSync(uri.fsPath, this.playerManager.exportPreferences(), 'utf8');
+                    vscode.window.showInformationMessage(`Random weights exported: ${uri.fsPath}`);
+                }
+                break;
+            }
+            case 'importPreferences': {
+                const uris = await vscode.window.showOpenDialog({
+                    canSelectFiles: true,
+                    canSelectFolders: false,
+                    canSelectMany: false,
+                    filters: { 'JSON': ['json'] },
+                });
+                if (uris && uris.length > 0) {
+                    try {
+                        const json = fs.readFileSync(uris[0].fsPath, 'utf8');
+                        const count = this.playerManager.importPreferences(json);
+                        vscode.window.showInformationMessage(`Imported ${count} random weight rule(s)`);
+                    } catch (e) {
+                        vscode.window.showErrorMessage(`Failed to import random weights: ${e}`);
+                    }
+                }
+                break;
+            }
             case 'saveTunerState': {
                 if (message.tunerState) {
                     this.playerManager.saveTunerState(message.tunerState);
@@ -448,6 +532,7 @@ export class PlayerWebviewPanel {
                     <div class="track-title" id="trackTitle">No track selected</div>
                     <div class="track-artist" id="trackArtist">-</div>
                     <div class="track-album" id="trackAlbum">-</div>
+                    <div class="current-weight-badge" id="currentWeightBadge" title="Random weight for the current track">Weight 1.00×</div>
                 </div>
             </div>
 
@@ -833,6 +918,7 @@ export class PlayerWebviewPanel {
                 <button class="tab" data-tab="folders">Folders</button>
                 <button class="tab" data-tab="queue">Queue</button>
                 <button class="tab" data-tab="history">History</button>
+                <button class="tab" data-tab="weights">Weights</button>
                 <div class="sort-controls">
                     <select id="sortField" title="Sort by">
                         <option value="random">Random</option>
@@ -842,6 +928,8 @@ export class PlayerWebviewPanel {
                         <option value="dateModified">Date Modified</option>
                         <option value="quality">Audio Quality</option>
                         <option value="duration">Duration</option>
+                        <option value="probabilityDesc">Probability: high → low</option>
+                        <option value="probabilityAsc">Probability: low → high</option>
                     </select>
                     <button class="sort-dir-btn" id="sortDirBtn" title="Sort Direction">
                         <svg viewBox="0 0 24 24" class="sort-asc"><path d="M7 14l5-5 5 5z"/></svg>
@@ -868,6 +956,12 @@ export class PlayerWebviewPanel {
 
     public refresh() {
         this._postState('playlistChange');
+    }
+
+    public showWeightManager() {
+        const post = () => this._panel.webview.postMessage({ command: 'openWeightManager' });
+        post();
+        setTimeout(post, 120);
     }
 
     public dispose() {

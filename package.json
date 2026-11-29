@@ -2,7 +2,7 @@
   "name": "music-radio",
   "displayName": "music-radio",
   "description": "A music player with real-time lyrics display for VSCode",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "publisher": "Echo-Denia",
   "icon": "media/marketplace-icon.png",
   "repository": {
@@ -151,6 +151,37 @@
         "command": "music-radio.reloadFolder",
         "title": "Music Radio: Reload Folder",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "music-radio.setTrackWeight",
+        "title": "Music Radio: Set Random Weight...",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "music-radio.raiseTrackWeight",
+        "title": "Music Radio: Raise Random Weight",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "music-radio.lowerTrackWeight",
+        "title": "Music Radio: Lower Random Weight",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "music-radio.resetTrackWeight",
+        "title": "Music Radio: Reset Random Weight"
+      },
+      {
+        "command": "music-radio.openWeightManager",
+        "title": "Music Radio: Open Random Weight Manager"
+      },
+      {
+        "command": "music-radio.toggleRandomMode",
+        "title": "Music Radio: Toggle Weighted / Pure Random"
+      },
+      {
+        "command": "music-radio.toggleRecommendations",
+        "title": "Music Radio: Toggle Smart Recommendation Weighting"
       }
     ],
     "menus": {
@@ -223,6 +254,26 @@
           "group": "2_file@3"
         },
         {
+          "command": "music-radio.setTrackWeight",
+          "when": "view == music-radio-library && viewItem == track",
+          "group": "3_weight@1"
+        },
+        {
+          "command": "music-radio.raiseTrackWeight",
+          "when": "view == music-radio-library && viewItem == track",
+          "group": "3_weight@2"
+        },
+        {
+          "command": "music-radio.lowerTrackWeight",
+          "when": "view == music-radio-library && viewItem == track",
+          "group": "3_weight@3"
+        },
+        {
+          "command": "music-radio.resetTrackWeight",
+          "when": "view == music-radio-library && viewItem == track",
+          "group": "3_weight@4"
+        },
+        {
           "command": "music-radio.removeFolder",
           "when": "view == music-radio-library && viewItem == folder",
           "group": "1_folder@1"
@@ -261,6 +312,20 @@
           "type": "boolean",
           "default": false,
           "description": "Shuffle mode"
+        },
+        "music-radio.randomMode": {
+          "type": "string",
+          "enum": [
+            "weighted",
+            "uniform"
+          ],
+          "default": "weighted",
+          "description": "Random playback mode. Weighted uses manual preference multipliers; uniform keeps the original pure random behavior."
+        },
+        "music-radio.recommendationsEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow lightweight history-based recommendation factors to adjust tracks without a manual random-weight rule."
         },
         "music-radio.repeat": {
           "type": "string",

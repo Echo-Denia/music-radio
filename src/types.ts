@@ -30,6 +30,58 @@ export interface Lyrics {
 
 export type RepeatMode = 'none' | 'all' | 'one';
 
+export type RandomMode = 'uniform' | 'weighted';
+
+export type PlayPreferenceLevel =
+    | 'minimal'
+    | 'veryLow'
+    | 'low'
+    | 'slightlyLow'
+    | 'normal'
+    | 'slightlyHigh'
+    | 'high'
+    | 'veryHigh'
+    | 'extremeHigh'
+    | 'custom';
+
+export interface PlayPreferenceRule {
+    filePath: string;
+    level: PlayPreferenceLevel;
+    multiplier: number;
+    manualLocked: boolean;
+    createdAt: number;
+    updatedAt: number;
+}
+
+export interface PlaybackSignals {
+    playCount: number;
+    completeCount: number;
+    skipCount: number;
+    lastPlayedAt: number;
+    updatedAt: number;
+}
+
+export interface TrackWeightView {
+    level: PlayPreferenceLevel;
+    multiplier: number;
+    effectiveWeight: number;
+    probability: number;
+    recommendationFactor: number;
+    manual: boolean;
+    filePath: string;
+}
+
+export interface PlayPreferenceSnapshot {
+    revision: number;
+    randomMode: RandomMode;
+    recommendationsEnabled: boolean;
+    totalWeight: number;
+    current: TrackWeightView | null;
+    tracks: Record<string, TrackWeightView>;
+    orphans: PlayPreferenceRule[];
+    levels: Array<{ level: PlayPreferenceLevel; label: string; multiplier: number }>;
+}
+
 export interface PlayerState {
     currentTrack: Track | null;
     isPlaying: boolean;
@@ -41,6 +93,9 @@ export interface PlayerState {
     playlist: Track[];
     queue: Track[];
     history: Track[];
+    randomMode?: RandomMode;
+    recommendationsEnabled?: boolean;
+    preferences?: PlayPreferenceSnapshot;
 }
 
 export interface MusicFolder {

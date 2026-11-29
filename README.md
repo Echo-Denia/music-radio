@@ -14,7 +14,8 @@
 - 📝 **实时歌词** - 播放时同步显示音乐文件的内嵌歌词、外挂歌词等，支持显示实时歌词在底边栏便于摸鱼（如果音乐文件有内嵌/外挂实时歌词的话）
 - 🏷️ **元数据编辑** - 支持查看和编辑音频文件的元数据（标题、艺术家、专辑、流派、年份、音轨号、评论、歌词），可保存到原文件或另存为新文件
 - 📂 **音乐库管理** - 添加本地音乐文件夹，自动扫描音乐文件
-- 🔀 **播放模式** - 支持随机播放、列表循环、单曲循环
+- 🔀 **播放模式** - 支持加权随机播放、原始纯随机播放、列表循环、单曲循环
+- ⚖️ **随机权重** - 可为每首歌设置 10 档随机偏好（含极小概率与自定义倍率），在列表/右键/音乐库树/权重面板中管理，并显示下一首被抽中的概率
 - 🔍 **音乐搜索** - 快速搜索音乐库中的歌曲
 - 🎛️ **播放控制** - 播放/暂停、上一首/下一首、音量调节，支持在底边栏控制播放情况，便于摸鱼
 - 📋 **播放列表** - 支持播放下一首、移除歌曲、清空列表
@@ -77,8 +78,28 @@ code --install-extension Echo-Denia.music-radio
 - `Music Radio: Previous Track` - 上一首
 - `Music Radio: Toggle Shuffle` - 切换随机播放
 - `Music Radio: Toggle Repeat` - 切换循环模式
+- `Music Radio: Toggle Weighted / Pure Random` - 在加权随机与原始纯随机之间切换
+- `Music Radio: Set Random Weight...` - 设置当前曲目/选中曲目的随机权重
+- `Music Radio: Raise Random Weight` / `Lower Random Weight` - 快速提高/降低一档
+- `Music Radio: Open Random Weight Manager` - 打开随机权重管理面板
+- `Music Radio: Toggle Smart Recommendation Weighting` - 开关轻量历史推荐修正
 
-### 4. 快捷键
+### 4. 随机权重
+
+加权随机是默认随机模式。每首歌可以使用 10 个档位：极小概率、很低、低、稍低、普通、稍高、高、很高、极高、自定义倍率；其中"极小概率"不是完全禁止，只是给了极小的正权重。
+
+可使用以下入口调整：
+
+- 播放器正在播放区域右键 → `Random weight`
+- 播放列表曲目右键 → `Random weight`
+- 左侧 Music Library 树中曲目右键 → `Set Random Weight...` / `Raise` / `Lower` / `Reset`
+- 播放列表 `Weights` 标签页 → 批量选择、排序、导入/导出 JSON、清理失效规则
+
+在 `Weights` 标签页中还可以切换随机模式，并决定是否启用基于播放/完成/跳过历史的轻量推荐修正。手动设置过权重的曲目默认锁定，不会被推荐因子覆盖。权重数据保存在 VS Code 扩展的 `globalState` 中，不修改音频文件、歌词文件或原有落盘位置。
+
+启用加权随机时，播放列表会显示每首歌"下一次被抽中"的概率；正在播放区域会显示当前曲目的倍率。纯随机模式下概率显示为 `uniform`，播放行为与旧版一致。
+
+### 5. 快捷键
 
 可以在 VSCode 的键盘快捷方式设置中自定义快捷键：
 
@@ -98,6 +119,8 @@ code --install-extension Echo-Denia.music-radio
 - **Music Folders** - 音乐文件夹路径列表
 - **Volume** - 默认音量（0-100）
 - **Shuffle** - 随机播放模式
+- **Random Mode** - 随机模式（weighted 加权随机 / uniform 原始纯随机，默认 weighted）
+- **Smart Recommendation Weighting** - 是否允许播放历史轻微影响未手动设权曲目（默认关闭）
 - **Repeat** - 循环模式（none/all/one）
 - **Supported Formats** - 支持的音频格式扩展名
 
