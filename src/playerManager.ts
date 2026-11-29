@@ -66,6 +66,7 @@ export class PlayerManager {
     private _trackGeneration = 0;
     private _actualDuration = 0;
     private _tunerState: any = null;
+    private _configListener: vscode.Disposable | undefined;
 
     constructor(context: vscode.ExtensionContext) {
         this.context = context;
@@ -79,6 +80,22 @@ export class PlayerManager {
         this.musicFolders = config.get<string[]>('musicFolders', []);
         this._tunerState = context.globalState.get('tunerState', null);
         this._preferences = new PlayPreferenceStore(context);
+        this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
+            if (e.affectsConfiguration('music-radio.randomMode')) {
+                const mode = vscode.workspace.getConfiguration('music-radio').get<RandomMode>('randomMode', 'weighted');
+                if (mode !== this.randomMode) {
+                    this.randomMode = mode;
+                    this._onDidChange.fire('stateChange');
+                }
+            }
+            if (e.affectsConfiguration('music-radio.recommendationsEnabled')) {
+                const enabled = vscode.workspace.getConfiguration('music-radio').get<boolean>('recommendationsEnabled', false);
+                if (enabled !== this.recommendationsEnabled) {
+                    this.recommendationsEnabled = enabled;
+                    this._onDidChange.fire('stateChange');
+                }
+            }
+        });
         this._startSaveTimer();
     }
 
@@ -108,11 +125,26 @@ export class PlayerManager {
         );
     }
 
+    private async _updateConfigValue<T>(key: string, value: T): Promise<void> {
+        const config = vscode.workspace.getConfiguration('music-radio');
+        const inspected = config.inspect<T>(key);
+        const target = inspected?.workspaceValue !== undefined
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+        try {
+            await config.update(key, value, target);
+        } catch {
+            await config.update(key, value, vscode.ConfigurationTarget.Global);
+        }
+    }
+
     async setRandomMode(mode: RandomMode): Promise<void> {
-        if (mode === this.randomMode) { return; }
-        this.randomMode = mode;
-        await vscode.workspace.getConfiguration('music-radio').update('randomMode', mode, true);
-        this._onDidChange.fire('stateChange');
+        await this._updateConfigValue('randomMode', mode);
+        const effective = vscode.workspace.getConfiguration('music-radio').get<RandomMode>('randomMode', mode);
+        if (effective !== this.randomMode) {
+            this.randomMode = effective;
+            this._onDidChange.fire('stateChange');
+        }
     }
 
     async toggleRandomMode(): Promise<void> {
@@ -120,10 +152,12 @@ export class PlayerManager {
     }
 
     async setRecommendationsEnabled(enabled: boolean): Promise<void> {
-        if (enabled === this.recommendationsEnabled) { return; }
-        this.recommendationsEnabled = enabled;
-        await vscode.workspace.getConfiguration('music-radio').update('recommendationsEnabled', enabled, true);
-        this._onDidChange.fire('stateChange');
+        await this._updateConfigValue('recommendationsEnabled', enabled);
+        const effective = vscode.workspace.getConfiguration('music-radio').get<boolean>('recommendationsEnabled', enabled);
+        if (effective !== this.recommendationsEnabled) {
+            this.recommendationsEnabled = effective;
+            this._onDidChange.fire('stateChange');
+        }
     }
 
     async toggleRecommendations(): Promise<void> {
@@ -171,7 +205,9 @@ export class PlayerManager {
     }
 
     purgeStalePreferences(): number {
-        const removed = this._preferences.purgeStale(this.playlist);
+        const validTracks = [...this.playlist, ...this.queue, ...this.history];
+        if (this.currentTrack) { validTracks.push(this.currentTrack); }
+        const removed = this._preferences.purgeStale(validTracks);
         if (removed > 0) { this._onDidChange.fire('stateChange'); }
         return removed;
     }
@@ -321,7 +357,7 @@ export class PlayerManager {
         }
 
         this.currentTrack = track;
-        this._preferences.recordSignal(track.filePath, 'play');
+        this._preferences.recordSignal(track.filePath, 'play', this.recommendationsEnabled);
         this.isPlaying = true;
         this.currentTime = 0;
         this._lastTimeUpdateTime = Date.now();
@@ -506,7 +542,7 @@ export class PlayerManager {
         if (!fromTrackEnd && this.currentTrack && this.currentTime > 0) {
             const duration = this.getEffectiveDuration();
             if (duration <= 0 || this.currentTime < duration * 0.8) {
-                this._preferences.recordSignal(this.currentTrack.filePath, 'skip');
+                this._preferences.recordSignal(this.currentTrack.filePath, 'skip', this.recommendationsEnabled);
             }
         }
 
@@ -525,6 +561,11 @@ export class PlayerManager {
         }
 
         if (this.shuffle) {
+            if (this.playlist.length === 1 && fromTrackEnd && this.repeat === 'none') {
+                this.isPlaying = false;
+                this._onDidChange.fire('stateChange');
+                return;
+            }
             this.currentTrackIndex = this._pickRandomIndex();
         } else {
             this.currentTrackIndex++;
@@ -591,7 +632,7 @@ export class PlayerManager {
         this._processingTrackEnd = true;
         this._lastTrackEndTime = now;
         if (this.currentTrack) {
-            this._preferences.recordSignal(this.currentTrack.filePath, 'complete');
+            this._preferences.recordSignal(this.currentTrack.filePath, 'complete', this.recommendationsEnabled);
         }
         this._stopTrackEndTimer();
         try {
@@ -603,7 +644,7 @@ export class PlayerManager {
                 this._lastTimeUpdateTime = Date.now();
                 this._lastWebviewTimeUpdate = Date.now();
                 this._startTrackEndTimer();
-                this._onDidChange.fire('trackChange');
+                this._onDidChange.fire('repeatOne');
                 this.savePlaybackState();
                 return;
             }
@@ -917,15 +958,16 @@ export class PlayerManager {
         return this._isBackgroundPaused;
     }
 
-    dispose(): void {
+    async dispose(): Promise<void> {
         if (this._volumeSaveTimer) {
             clearTimeout(this._volumeSaveTimer);
             this._volumeSaveTimer = null;
-            vscode.workspace.getConfiguration('music-radio').update('volume', this.volume, true);
+            await vscode.workspace.getConfiguration('music-radio').update('volume', this.volume, true);
         }
         this.savePlaybackState();
         this._stopSaveTimer();
         this._stopTrackEndTimer();
-        this._preferences.dispose();
+        this._configListener?.dispose();
+        await this._preferences.dispose();
     }
 }

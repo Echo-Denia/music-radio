@@ -9,6 +9,8 @@
     let lastPreferenceRevision = -1;
     let selectedWeightTrackIds = {};
     let focusWeightTrackId = '';
+    let weightBulkLevel = 'normal';
+    let lastWeightSignature = '';
     let isSeeking = false;
     let isVolumeSeeking = false;
     let lastRenderedTrackCount = 0;
@@ -1101,8 +1103,13 @@
 
     function getTrackWeight(track) {
         if (!track) return null;
-        var prefs = getPreferences();
-        return prefs.tracks && prefs.tracks[track.id] ? prefs.tracks[track.id] : null;
+        var views = getPreferences().tracks || {};
+        if (views[track.id]) { return views[track.id]; }
+        var ids = Object.keys(views);
+        for (var i = 0; i < ids.length; i++) {
+            if (views[ids[i]].filePath === track.filePath) { return views[ids[i]]; }
+        }
+        return null;
     }
 
     function formatMultiplier(value) {
@@ -1601,12 +1608,15 @@
 
             var currentWeight = getTrackWeight(track);
             if (weightBadge) {
-                if (currentWeight) {
+                if (state.randomMode === 'uniform') {
+                    weightBadge.textContent = 'Uniform · 1.00×';
+                    weightBadge.className = 'current-weight-badge normal';
+                } else if (currentWeight) {
                     var badge = 'Weight ' + formatMultiplier(currentWeight.multiplier);
                     if (currentWeight.recommendationFactor && currentWeight.recommendationFactor !== 1) {
                         badge += ' · smart ' + formatMultiplier(currentWeight.recommendationFactor);
                     }
-                    if (state.randomMode === 'weighted' && currentWeight.effectiveWeight !== currentWeight.multiplier) {
+                    if (currentWeight.effectiveWeight !== currentWeight.multiplier) {
                         badge += ' · effective ' + formatMultiplier(currentWeight.effectiveWeight);
                     }
                     weightBadge.textContent = badge;
@@ -1953,11 +1963,20 @@
                 html += '<div class="item-artist">' + metaParts.join(' · ') + '</div>';
             }
             html += '</div>';
-            if (state.randomMode === 'weighted') {
+            var probText;
+            var probTitle;
+            if (state.randomMode === 'uniform') {
+                probText = 'uniform';
+                probTitle = 'Pure random mode: weights are not used';
+            } else if ((state.queue || []).length > 0) {
+                probText = 'queued';
+                probTitle = 'Queue is active; weighted random is used only when the queue is empty';
+            } else {
                 var weightView = getTrackWeight(track);
-                var prob = weightView ? formatProbability(weightView.probability) : '0%';
-                html += '<div class="item-probability" title="Chance of being picked next">' + prob + '</div>';
+                probText = weightView ? formatProbability(weightView.probability) : '0%';
+                probTitle = 'Chance of being picked next when the queue is empty';
             }
+            html += '<div class="item-probability" title="' + probTitle + '">' + probText + '</div>';
             if (track.duration > 0) {
                 html += '<div class="item-duration">' + formatTime(track.duration) + '</div>';
             }
@@ -2007,13 +2026,33 @@
         var levels = (prefs.levels && prefs.levels.length)
             ? prefs.levels
             : [{ level: 'normal', label: 'Normal (same)', multiplier: 1 }];
-        var tracks = state.playlist || [];
-        var selectedCount = getSelectedWeightTrackIds().length;
+        var tracks = getFilteredAndSortedItems();
+        var selectedIds = getSelectedWeightTrackIds().sort();
+        var selectedCount = selectedIds.length;
         var mode = state.randomMode || 'weighted';
+        var queueActive = (state.queue || []).length > 0;
+
+        var signature = [
+            prefs.revision || 0,
+            mode,
+            state.recommendationsEnabled ? 'smart' : 'plain',
+            queueActive ? 'queued' : 'free',
+            weightBulkLevel,
+            sortField,
+            sortAscending ? 'asc' : 'desc',
+            levels.map(function (d) { return d.level; }).join(','),
+            (prefs.orphans || []).length,
+            selectedIds.join(','),
+            tracks.map(function (t) { return t.id + ':' + (t.title || '') + ':' + (t.artist || ''); }).join('|'),
+        ].join('~~');
+        if (signature === lastWeightSignature && !focusWeightTrackId) {
+            lastRenderedTab = currentTab;
+            return;
+        }
 
         var levelOptions = '';
         levels.forEach(function (def) {
-            levelOptions += '<option value="' + escapeHtml(def.level) + '">' + escapeHtml(def.label) + ' · ' + formatMultiplier(def.multiplier) + '</option>';
+            levelOptions += '<option value="' + escapeHtml(def.level) + '"' + (def.level === weightBulkLevel ? ' selected' : '') + '>' + escapeHtml(def.label) + ' · ' + formatMultiplier(def.multiplier) + '</option>';
         });
 
         var html = '<div class="weight-manager">';
@@ -2053,8 +2092,9 @@
                 html += '<option value="' + escapeHtml(def.level) + '"' + (def.level === view.level ? ' selected' : '') + '>' + escapeHtml(def.label) + '</option>';
             });
             html += '</select>';
-            html += '<input class="weight-custom" type="number" min="0.0001" step="0.1" value="' + Number(view.multiplier || 1) + '"' + (view.level === 'custom' ? '' : ' disabled') + '>';
-            html += '<span class="weight-probability">' + (mode === 'weighted' ? formatProbability(view.probability) : 'uniform') + '</span>';
+            html += '<input class="weight-custom" type="number" min="0.0001" step="any" value="' + Number(view.multiplier || 1) + '"' + (view.level === 'custom' ? '' : ' disabled') + '>';
+            var probText = mode === 'uniform' ? 'uniform' : (queueActive ? 'queued' : formatProbability(view.probability));
+            html += '<span class="weight-probability">' + probText + '</span>';
             html += '<span class="weight-smart">' + (view.manual ? 'locked' : formatMultiplier(view.recommendationFactor)) + '</span>';
             html += '<span class="weight-actions">';
             html += '<button class="weight-icon-btn" data-weight-action="raise" title="Raise">▲</button>';
@@ -2084,6 +2124,13 @@
         if (recToggle) {
             recToggle.addEventListener('change', function () {
                 vscode.postMessage({ command: 'setRecommendationsEnabled', enabled: !!recToggle.checked });
+            });
+        }
+
+        var bulkLevelSelect = document.getElementById('weightBulkLevel');
+        if (bulkLevelSelect) {
+            bulkLevelSelect.addEventListener('change', function () {
+                weightBulkLevel = bulkLevelSelect.value;
             });
         }
 
@@ -2170,7 +2217,13 @@
         }
 
         var purgeBtn = document.getElementById('weightPurge');
-        if (purgeBtn) { purgeBtn.addEventListener('click', function () { vscode.postMessage({ command: 'purgeStalePreferences' }); }); }
+        if (purgeBtn) {
+            purgeBtn.addEventListener('click', function () {
+                if (window.confirm('Remove weight rules whose files no longer exist? Rules for temporarily unavailable files are kept.')) {
+                    vscode.postMessage({ command: 'purgeStalePreferences' });
+                }
+            });
+        }
 
         var exportBtn = document.getElementById('weightExport');
         if (exportBtn) { exportBtn.addEventListener('click', function () { vscode.postMessage({ command: 'exportPreferences' }); }); }
@@ -2186,6 +2239,8 @@
                 }
             });
         }
+
+        lastWeightSignature = signature;
 
         if (focusWeightTrackId) {
             var row = playlist.querySelector('.weight-row[data-track-id="' + focusWeightTrackId + '"]');
@@ -3205,6 +3260,15 @@
             seekCooldown = true;
             setTimeout(function () { seekCooldown = false; }, SEEK_COOLDOWN_MS);
             syncProgressFromServer();
+        } else if (message.event === 'repeatOne') {
+            if (lastAudioUrl) {
+                seekCooldown = true;
+                try { audio.currentTime = 0; } catch (e) { /* ignore */ }
+                setTimeout(function () { seekCooldown = false; }, SEEK_COOLDOWN_MS);
+                if (state.isPlaying && audio.paused) {
+                    startAudioPlayback();
+                }
+            }
         } else if (message.event === 'stateChange') {
             if (state.isPlaying && !oldIsPlaying) {
                 if (userInitiatedPlay) { userInitiatedPlay = false; }

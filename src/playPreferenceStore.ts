@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
@@ -12,6 +13,13 @@ import {
 
 const RULE_STORAGE_KEY = 'music-radio.playPreferences.v1';
 const SIGNAL_STORAGE_KEY = 'music-radio.playSignals.v1';
+const MAX_MULTIPLIER = 1_000_000_000;
+
+function sanitizeMultiplier(value: unknown, fallback: number): number {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) { return fallback; }
+    return Math.min(n, MAX_MULTIPLIER);
+}
 
 interface LevelDefinition {
     level: PlayPreferenceLevel;
@@ -38,8 +46,12 @@ const STEP_LEVELS: PlayPreferenceLevel[] = LEVEL_DEFINITIONS
     .map(d => d.level);
 
 export function normalizeTrackKey(filePath: string): string {
-    const resolved = path.resolve(filePath).replace(/\\/g, '/');
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const raw = filePath.trim();
+    const looksWindows = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\');
+    const resolved = (looksWindows
+        ? path.win32.resolve(raw)
+        : path.resolve(raw)).replace(/\\/g, '/');
+    return looksWindows || process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 export function getPreferenceLevels(): Array<{ level: PlayPreferenceLevel; label: string; multiplier: number }> {
@@ -75,6 +87,7 @@ export class PlayPreferenceStore {
     private _loaded = false;
     private _ruleSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private _signalSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    private _pendingSaves: Promise<void>[] = [];
 
     constructor(private context: vscode.ExtensionContext) {
         this.load();
@@ -92,8 +105,8 @@ export class PlayPreferenceStore {
                 if (!rule || !rule.filePath) { continue; }
                 const level = LEVEL_MAP.has(rule.level) ? rule.level : 'normal';
                 const definition = LEVEL_MAP.get(level)!;
-                const multiplier = level === 'custom' && rule.multiplier > 0
-                    ? rule.multiplier
+                const multiplier = level === 'custom'
+                    ? sanitizeMultiplier(rule.multiplier, definition.multiplier)
                     : definition.multiplier;
                 this._rules.set(normalizeTrackKey(rule.filePath), {
                     ...rule,
@@ -142,14 +155,14 @@ export class PlayPreferenceStore {
 
     private _saveRules(): void {
         const data: StoredRuleData = { version: 1, rules: [...this._rules.values()] };
-        void this.context.globalState.update(RULE_STORAGE_KEY, data);
+        this._pendingSaves.push(Promise.resolve(this.context.globalState.update(RULE_STORAGE_KEY, data)).then(() => undefined, () => undefined));
     }
 
     private _saveSignals(): void {
         const signals: Record<string, PlaybackSignals> = {};
         for (const [key, value] of this._signals) { signals[key] = value; }
         const data: StoredSignalData = { version: 1, signals };
-        void this.context.globalState.update(SIGNAL_STORAGE_KEY, data);
+        this._pendingSaves.push(Promise.resolve(this.context.globalState.update(SIGNAL_STORAGE_KEY, data)).then(() => undefined, () => undefined));
     }
 
     getRule(filePath: string): PlayPreferenceRule | undefined {
@@ -165,8 +178,7 @@ export class PlayPreferenceStore {
         const definition = LEVEL_MAP.get(level) || LEVEL_MAP.get('normal')!;
         let multiplier = definition.multiplier;
         if (level === 'custom') {
-            const requested = Number(customMultiplier);
-            multiplier = Number.isFinite(requested) && requested > 0 ? requested : 1;
+            multiplier = sanitizeMultiplier(customMultiplier, definition.multiplier);
         }
         const now = Date.now();
         const existing = this._rules.get(key);
@@ -174,7 +186,7 @@ export class PlayPreferenceStore {
             filePath,
             level,
             multiplier,
-            manualLocked: existing ? existing.manualLocked : true,
+            manualLocked: true,
             createdAt: existing?.createdAt || now,
             updatedAt: now,
         };
@@ -222,7 +234,7 @@ export class PlayPreferenceStore {
         this._scheduleSignalSave();
     }
 
-    recordSignal(filePath: string, event: 'play' | 'complete' | 'skip'): void {
+    recordSignal(filePath: string, event: 'play' | 'complete' | 'skip', bumpUiRevision = true): void {
         const key = normalizeTrackKey(filePath);
         const now = Date.now();
         const signal: PlaybackSignals = this._signals.get(key) || {
@@ -243,7 +255,9 @@ export class PlayPreferenceStore {
         }
         signal.updatedAt = now;
         this._signals.set(key, signal);
-        this._bumpRevision();
+        if (bumpUiRevision) {
+            this._bumpRevision();
+        }
         this._scheduleSignalSave();
     }
 
@@ -272,7 +286,7 @@ export class PlayPreferenceStore {
     getManualMultiplier(filePath: string): number {
         const rule = this.getRule(filePath);
         if (!rule) { return 1; }
-        return rule.multiplier > 0 ? rule.multiplier : 1;
+        return sanitizeMultiplier(rule.multiplier, 1);
     }
 
     private _buildTrackView(
@@ -284,15 +298,17 @@ export class PlayPreferenceStore {
     ): TrackWeightView {
         const key = normalizeTrackKey(track.filePath);
         const rule = this._rules.get(key);
-        const multiplier = rule ? rule.multiplier : 1;
+        const multiplier = rule ? sanitizeMultiplier(rule.multiplier, 1) : 1;
         const allowRecommendation = recommendationsEnabled && (!rule || !rule.manualLocked);
         const recommendationFactor = allowRecommendation ? this._recommendationFactor(key) : 1;
+        const rawWeight = multiplier * recommendationFactor;
         const effectiveWeight = randomMode === 'uniform'
             ? 1
-            : Math.max(0, multiplier * recommendationFactor);
-        const probability = currentKey === key || totalWeight <= 0
+            : (Number.isFinite(rawWeight) ? Math.max(0, rawWeight) : 1);
+        const rawProbability = effectiveWeight / totalWeight;
+        const probability = currentKey === key || totalWeight <= 0 || !Number.isFinite(rawProbability)
             ? 0
-            : effectiveWeight / totalWeight;
+            : rawProbability;
 
         return {
             level: rule?.level || 'normal',
@@ -328,6 +344,10 @@ export class PlayPreferenceStore {
             }
         }
 
+        if (!Number.isFinite(totalWeight) || totalWeight < 0) {
+            totalWeight = candidates.length > 0 ? candidates.length : 1;
+        }
+
         const views: Record<string, TrackWeightView> = {};
         let current: TrackWeightView | null = null;
         for (const track of tracks) {
@@ -342,6 +362,25 @@ export class PlayPreferenceStore {
             if (currentKey && normalizeTrackKey(track.filePath) === currentKey) {
                 current = view;
             }
+        }
+
+        if (!current && currentFilePath) {
+            const pseudoTrack: Track = {
+                id: '__current__',
+                filePath: currentFilePath,
+                title: '',
+                artist: '',
+                album: '',
+                duration: 0,
+                fileName: path.basename(currentFilePath),
+            };
+            current = this._buildTrackView(
+                pseudoTrack,
+                currentKey,
+                randomMode,
+                recommendationsEnabled,
+                totalWeight,
+            );
         }
 
         const playlistKeys = new Set(tracks.map(t => normalizeTrackKey(t.filePath)));
@@ -381,10 +420,11 @@ export class PlayPreferenceStore {
             let weight = 1;
             if (randomMode === 'weighted') {
                 const rule = this._rules.get(key);
-                const multiplier = rule ? rule.multiplier : 1;
+                const multiplier = rule ? sanitizeMultiplier(rule.multiplier, 1) : 1;
                 const allowRecommendation = recommendationsEnabled && (!rule || !rule.manualLocked);
                 const recFactor = allowRecommendation ? this._recommendationFactor(key) : 1;
-                weight = Math.max(0, multiplier * recFactor);
+                const rawWeight = multiplier * recFactor;
+                weight = Number.isFinite(rawWeight) ? Math.max(0, rawWeight) : 1;
             }
             candidates.push({ index, weight });
             total += weight;
@@ -392,7 +432,7 @@ export class PlayPreferenceStore {
 
         if (candidates.length === 0) { return 0; }
 
-        if (randomMode === 'uniform' || total <= 0) {
+        if (randomMode === 'uniform' || total <= 0 || !Number.isFinite(total)) {
             return candidates[Math.floor(Math.random() * candidates.length)].index;
         }
 
@@ -406,24 +446,30 @@ export class PlayPreferenceStore {
 
     purgeStale(tracks: Track[]): number {
         const validKeys = new Set(tracks.map(t => normalizeTrackKey(t.filePath)));
-        let removed = 0;
-        for (const key of [...this._rules.keys()]) {
-            if (!validKeys.has(key)) {
+        let rulesRemoved = 0;
+        let signalsRemoved = 0;
+
+        for (const [key, rule] of [...this._rules.entries()]) {
+            if (!validKeys.has(key) && !fs.existsSync(rule.filePath)) {
                 this._rules.delete(key);
-                removed++;
+                rulesRemoved++;
             }
         }
+
+        const remainingRuleKeys = new Set(this._rules.keys());
         for (const key of [...this._signals.keys()]) {
-            if (!validKeys.has(key)) {
+            if (!validKeys.has(key) && !remainingRuleKeys.has(key)) {
                 this._signals.delete(key);
+                signalsRemoved++;
             }
         }
-        if (removed > 0) {
+
+        if (rulesRemoved > 0 || signalsRemoved > 0) {
             this._bumpRevision();
-            this._scheduleRuleSave();
-            this._scheduleSignalSave();
+            if (rulesRemoved > 0) { this._scheduleRuleSave(); }
+            if (signalsRemoved > 0) { this._scheduleSignalSave(); }
         }
-        return removed;
+        return rulesRemoved;
     }
 
     exportJson(): string {
@@ -442,8 +488,8 @@ export class PlayPreferenceStore {
             if (!raw || typeof raw.filePath !== 'string' || !raw.filePath) { continue; }
             const level: PlayPreferenceLevel = LEVEL_MAP.has(raw.level) ? raw.level : 'normal';
             const definition = LEVEL_MAP.get(level)!;
-            const multiplier = level === 'custom' && Number(raw.multiplier) > 0
-                ? Number(raw.multiplier)
+            const multiplier = level === 'custom'
+                ? sanitizeMultiplier(raw.multiplier, definition.multiplier)
                 : definition.multiplier;
             this._rules.set(normalizeTrackKey(raw.filePath), {
                 filePath: raw.filePath,
@@ -462,7 +508,7 @@ export class PlayPreferenceStore {
         return imported;
     }
 
-    dispose(): void {
+    async dispose(): Promise<void> {
         if (this._ruleSaveTimer) {
             clearTimeout(this._ruleSaveTimer);
             this._ruleSaveTimer = null;
@@ -473,5 +519,8 @@ export class PlayPreferenceStore {
         }
         this._saveRules();
         this._saveSignals();
+        const pending = this._pendingSaves;
+        this._pendingSaves = [];
+        await Promise.all(pending);
     }
 }

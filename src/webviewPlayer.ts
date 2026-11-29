@@ -959,12 +959,12 @@ export class PlayerWebviewPanel {
     }
 
     public showWeightManager(trackId?: string) {
-        const post = () => this._panel.webview.postMessage({
-            command: 'openWeightManager',
-            trackId,
-        });
-        post();
-        setTimeout(post, 120);
+        setTimeout(() => {
+            this._panel.webview.postMessage({
+                command: 'openWeightManager',
+                trackId,
+            });
+        }, 120);
     }
 
     public dispose() {

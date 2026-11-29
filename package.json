@@ -2,7 +2,7 @@
   "name": "music-radio",
   "displayName": "music-radio",
   "description": "A music player with real-time lyrics display for VSCode",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "publisher": "Echo-Denia",
   "icon": "media/marketplace-icon.png",
   "repository": {
@@ -287,6 +287,36 @@
           "command": "music-radio.reloadFolder",
           "when": "view == music-radio-library && viewItem == folder",
           "group": "inline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "music-radio.setTrackWeight",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.raiseTrackWeight",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.lowerTrackWeight",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.resetTrackWeight",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.openWeightManager",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.toggleRandomMode",
+          "when": "!music-radio:remoteMode"
+        },
+        {
+          "command": "music-radio.toggleRecommendations",
+          "when": "!music-radio:remoteMode"
         }
       ]
     },

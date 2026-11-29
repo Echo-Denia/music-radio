@@ -738,7 +738,7 @@ async function disposeExtension(): Promise<void> {
     }
 
     if (isHostMode) {
-        playerManager?.dispose();
+        await playerManager?.dispose();
         PlayerWebviewPanel.disposeCurrent();
         await stopServer();
     } else {
@@ -755,10 +755,10 @@ async function restartExtension(): Promise<void> {
     }
 }
 
-export function deactivate() {
+export async function deactivate(): Promise<void> {
     if (isHostMode) {
-        playerManager?.dispose();
-        stopServer();
+        await playerManager?.dispose();
+        await stopServer();
     } else {
         remoteClient?.dispose();
     }

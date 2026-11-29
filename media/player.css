@@ -1367,11 +1367,13 @@ body {
 
 .weight-table {
   overflow-y: auto;
+  overflow-x: auto;
   padding: 4px 0;
 }
 
 .weight-row {
   display: grid;
+  min-width: 640px;
   grid-template-columns: 24px minmax(120px, 1.6fr) minmax(120px, 1.2fr) 66px 56px 58px 88px;
   align-items: center;
   gap: 6px;
