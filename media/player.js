@@ -1098,13 +1098,29 @@
     generateRandomSortKeys();
 
     function getPreferences() {
-        return state.preferences || { tracks: {}, levels: [], revision: 0, randomMode: 'weighted' };
+        if (!state.preferences) {
+            state.preferences = {
+                tracks: {},
+                levels: [],
+                revision: 0,
+                randomMode: state.randomMode || 'weighted',
+                recommendationsEnabled: !!state.recommendationsEnabled,
+                totalWeight: 0,
+                current: null,
+                orphans: [],
+            };
+        }
+        return state.preferences;
     }
 
     function getTrackWeight(track) {
         if (!track) return null;
-        var views = getPreferences().tracks || {};
+        var prefs = getPreferences();
+        var views = prefs.tracks || {};
         if (views[track.id]) { return views[track.id]; }
+        if (state.currentTrack && track.id === state.currentTrack.id && prefs.current) {
+            return prefs.current;
+        }
         var ids = Object.keys(views);
         for (var i = 0; i < ids.length; i++) {
             if (views[ids[i]].filePath === track.filePath) { return views[ids[i]]; }
@@ -1115,8 +1131,7 @@
     function formatMultiplier(value) {
         var n = Number(value || 1);
         if (n === 0) return '0×';
-        if (n < 0.01) return n.toExponential(1) + '×';
-        if (n < 1) return n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + '×';
+        if (n < 1) return n.toPrecision(3).replace(/0+$/, '').replace(/\.$/, '') + '×';
         return (n >= 100 ? n.toFixed(0) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')) + '×';
     }
 
@@ -2022,11 +2037,31 @@
     }
 
     function renderWeightsView() {
+        if (lastRenderedTab !== 'weights') {
+            lastWeightSignature = '';
+        }
         var prefs = getPreferences();
         var levels = (prefs.levels && prefs.levels.length)
             ? prefs.levels
             : [{ level: 'normal', label: 'Normal (same)', multiplier: 1 }];
         var tracks = getFilteredAndSortedItems();
+        var extraTracks = [];
+        var appendExtraTrack = function (candidate) {
+            if (!candidate) { return; }
+            var exists = tracks.some(function (t) {
+                return t.id === candidate.id || t.filePath === candidate.filePath;
+            }) || extraTracks.some(function (t) {
+                return t.id === candidate.id || t.filePath === candidate.filePath;
+            });
+            if (!exists) { extraTracks.push(candidate); }
+        };
+        appendExtraTrack(state.currentTrack);
+        if (focusWeightTrackId) {
+            appendExtraTrack(findTrackById(focusWeightTrackId));
+        }
+        if (extraTracks.length > 0) {
+            tracks = extraTracks.concat(tracks);
+        }
         var selectedIds = getSelectedWeightTrackIds().sort();
         var selectedCount = selectedIds.length;
         var mode = state.randomMode || 'weighted';
@@ -2084,7 +2119,7 @@
             var view = getTrackWeight(track) || { level: 'normal', multiplier: 1, probability: 0, recommendationFactor: 1, manual: false };
             var selected = !!selectedWeightTrackIds[track.id];
             var selectedAttr = selected ? ' checked' : '';
-            html += '<div class="weight-row" data-track-id="' + escapeHtml(track.id) + '">';
+            html += '<div class="weight-row" data-track-id="' + escapeHtml(track.id) + '" data-file-path="' + escapeHtml(track.filePath || '') + '">';
             html += '<input type="checkbox" class="weight-select" data-track-id="' + escapeHtml(track.id) + '"' + selectedAttr + '>';
             html += '<div class="weight-track"><div class="weight-track-title">' + escapeHtml(track.title || track.fileName) + '</div><div class="weight-track-artist">' + escapeHtml(track.artist || '') + '</div></div>';
             html += '<select class="weight-level" data-track-id="' + escapeHtml(track.id) + '">';
@@ -2244,6 +2279,18 @@
 
         if (focusWeightTrackId) {
             var row = playlist.querySelector('.weight-row[data-track-id="' + focusWeightTrackId + '"]');
+            if (!row) {
+                var focusTrack = findTrackById(focusWeightTrackId);
+                if (focusTrack && focusTrack.filePath) {
+                    var rows = playlist.querySelectorAll('.weight-row');
+                    for (var i = 0; i < rows.length; i++) {
+                        if (rows[i].dataset.filePath === focusTrack.filePath) {
+                            row = rows[i];
+                            break;
+                        }
+                    }
+                }
+            }
             if (row) {
                 var levelSelect = row.querySelector('.weight-level');
                 var customInput = row.querySelector('.weight-custom');
@@ -2384,7 +2431,8 @@
     function findTrackById(trackId) {
         return (state.playlist || []).find(function (t) { return t.id === trackId; })
             || (state.queue || []).find(function (t) { return t.id === trackId; })
-            || (state.history || []).find(function (t) { return t.id === trackId; });
+            || (state.history || []).find(function (t) { return t.id === trackId; })
+            || (state.currentTrack && state.currentTrack.id === trackId ? state.currentTrack : null);
     }
 
     function closeSubMenu() {
@@ -2425,6 +2473,39 @@
         sub.addEventListener('mouseleave', closeSubMenu);
     }
 
+    function applyOptimisticPreference(track, def) {
+        var prefs = getPreferences();
+        if (!prefs.tracks) { prefs.tracks = {}; }
+        var view = getTrackWeight(track) || {
+            filePath: track.filePath,
+            recommendationFactor: 1,
+            effectiveWeight: 1,
+            probability: 0,
+            manual: false,
+        };
+        view.level = def.level;
+        view.multiplier = def.multiplier;
+        view.manual = true;
+        view.effectiveWeight = state.randomMode === 'uniform'
+            ? 1
+            : def.multiplier * (view.recommendationFactor || 1);
+        prefs.tracks[track.id] = view;
+        lastRenderedTab = '';
+        lastWeightSignature = '';
+        updatePlayerInfo();
+        renderPlaylist();
+    }
+
+    function openWeightsForTrack(trackId) {
+        document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
+        var weightsTab = document.querySelector('.tab[data-tab="weights"]');
+        if (weightsTab) { weightsTab.classList.add('active'); }
+        currentTab = 'weights';
+        focusWeightTrackId = trackId || '';
+        lastRenderedTab = '';
+        renderPlaylist();
+    }
+
     function getWeightMenuItems(track) {
         var prefs = getPreferences();
         var levels = (prefs.levels && prefs.levels.length)
@@ -2437,9 +2518,10 @@
                 label: marker + def.label + ' · ' + formatMultiplier(def.multiplier),
                 action: function () {
                     if (def.level === 'custom') {
-                        vscode.postMessage({ command: 'openWeightManager', trackId: track.id });
+                        openWeightsForTrack(track.id);
                         return;
                     }
+                    applyOptimisticPreference(track, def);
                     vscode.postMessage({ command: 'setTrackPreference', trackId: track.id, level: def.level });
                 },
             };
@@ -3121,13 +3203,7 @@
     window.addEventListener('message', function (event) {
         var message = event.data;
         if (message.command === 'openWeightManager') {
-            focusWeightTrackId = message.trackId || '';
-            document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
-            var weightsTab = document.querySelector('.tab[data-tab="weights"]');
-            if (weightsTab) { weightsTab.classList.add('active'); }
-            currentTab = 'weights';
-            lastRenderedTab = '';
-            renderPlaylist();
+            openWeightsForTrack(message.trackId || '');
             return;
         }
         if (message.command === 'stateUpdate') {

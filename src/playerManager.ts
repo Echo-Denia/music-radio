@@ -208,7 +208,7 @@ export class PlayerManager {
         const validTracks = [...this.playlist, ...this.queue, ...this.history];
         if (this.currentTrack) { validTracks.push(this.currentTrack); }
         const removed = this._preferences.purgeStale(validTracks);
-        if (removed > 0) { this._onDidChange.fire('stateChange'); }
+        this._onDidChange.fire('stateChange');
         return removed;
     }
 
