@@ -958,8 +958,11 @@ export class PlayerWebviewPanel {
         this._postState('playlistChange');
     }
 
-    public showWeightManager() {
-        const post = () => this._panel.webview.postMessage({ command: 'openWeightManager' });
+    public showWeightManager(trackId?: string) {
+        const post = () => this._panel.webview.postMessage({
+            command: 'openWeightManager',
+            trackId,
+        });
         post();
         setTimeout(post, 120);
     }

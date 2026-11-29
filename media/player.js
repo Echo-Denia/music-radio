@@ -8,6 +8,7 @@
     let randomSortKeys = {};
     let lastPreferenceRevision = -1;
     let selectedWeightTrackIds = {};
+    let focusWeightTrackId = '';
     let isSeeking = false;
     let isVolumeSeeking = false;
     let lastRenderedTrackCount = 0;
@@ -2185,6 +2186,22 @@
                 }
             });
         }
+
+        if (focusWeightTrackId) {
+            var row = playlist.querySelector('.weight-row[data-track-id="' + focusWeightTrackId + '"]');
+            if (row) {
+                var levelSelect = row.querySelector('.weight-level');
+                var customInput = row.querySelector('.weight-custom');
+                if (levelSelect) { levelSelect.value = 'custom'; }
+                if (customInput) {
+                    customInput.disabled = false;
+                    customInput.focus();
+                    customInput.select();
+                }
+                row.scrollIntoView({ block: 'nearest' });
+            }
+            focusWeightTrackId = '';
+        }
     }
 
     function renderFoldersView() {
@@ -2364,6 +2381,10 @@
             return {
                 label: marker + def.label + ' · ' + formatMultiplier(def.multiplier),
                 action: function () {
+                    if (def.level === 'custom') {
+                        vscode.postMessage({ command: 'openWeightManager', trackId: track.id });
+                        return;
+                    }
                     vscode.postMessage({ command: 'setTrackPreference', trackId: track.id, level: def.level });
                 },
             };
@@ -3045,6 +3066,7 @@
     window.addEventListener('message', function (event) {
         var message = event.data;
         if (message.command === 'openWeightManager') {
+            focusWeightTrackId = message.trackId || '';
             document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
             var weightsTab = document.querySelector('.tab[data-tab="weights"]');
             if (weightsTab) { weightsTab.classList.add('active'); }

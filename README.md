@@ -93,7 +93,9 @@ code --install-extension Echo-Denia.music-radio
 - 播放器正在播放区域右键 → `Random weight`
 - 播放列表曲目右键 → `Random weight`
 - 左侧 Music Library 树中曲目右键 → `Set Random Weight...` / `Raise` / `Lower` / `Reset`
-- 播放列表 `Weights` 标签页 → 批量选择、排序、导入/导出 JSON、清理失效规则
+- 播放列表 `Weights` 标签页 → 批量选择、排序、导入/导出 JSON、清理失效规则、行内输入自定义倍率
+
+自定义倍率可直接在该曲目行的数字输入框中修改；从右键子菜单选择 `Custom multiplier` 会自动打开 `Weights` 标签页并聚焦对应输入框。命令面板的 `Set Random Weight...` 选择 `Custom multiplier` 后会弹出输入框。
 
 在 `Weights` 标签页中还可以切换随机模式，并决定是否启用基于播放/完成/跳过历史的轻量推荐修正。手动设置过权重的曲目默认锁定，不会被推荐因子覆盖。权重数据保存在 VS Code 扩展的 `globalState` 中，不修改音频文件、歌词文件或原有落盘位置。
 
