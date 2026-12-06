@@ -37,6 +37,8 @@
     let audioJustEnded = false;
     let isTrackEnding = false;
     let currentTrackGeneration = 0;
+    let metadataEditorTrackId = null;
+    let metadataEditorFieldsDirty = false;
 
     let serverPlayStartTime = 0;
     let serverPlayStartOffset = 0;
@@ -1681,7 +1683,11 @@
 
         var metaPanel = document.getElementById('metadataPanel');
         if (metaPanel && metaPanel.style.display === 'flex') {
-            loadMetadataEditor();
+            var metaTrack = state.currentTrack;
+            var metaTrackId = metaTrack ? metaTrack.id : null;
+            if (metaTrackId !== metadataEditorTrackId) {
+                loadMetadataEditor();
+            }
         }
     }
 
@@ -2727,10 +2733,23 @@
         });
     }
 
+    ['metaTitle', 'metaArtist', 'metaAlbum', 'metaGenre', 'metaYear', 'metaTrackNumber', 'metaComment', 'metaLyrics'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', markMetadataDirty);
+        }
+    });
+
     function loadMetadataEditor() {
         var track = state.currentTrack;
         if (!track) return;
+        metadataEditorTrackId = track.id;
+        metadataEditorFieldsDirty = false;
         vscode.postMessage({ command: 'getTrackMetadata', trackId: track.id });
+    }
+
+    function markMetadataDirty() {
+        metadataEditorFieldsDirty = true;
     }
 
     function saveMetadata() {
@@ -2746,6 +2765,7 @@
             comment: document.getElementById('metaComment').value,
             lyrics: document.getElementById('metaLyrics').value,
         };
+        metadataEditorFieldsDirty = false;
         vscode.postMessage({ command: 'saveTrackMetadata', trackId: track.id, metadata: metadata });
     }
 
@@ -2762,10 +2782,12 @@
             comment: document.getElementById('metaComment').value,
             lyrics: document.getElementById('metaLyrics').value,
         };
+        metadataEditorFieldsDirty = false;
         vscode.postMessage({ command: 'saveTrackMetadataAs', trackId: track.id, metadata: metadata });
     }
 
     function populateMetadataFields(metadata) {
+        if (metadataEditorFieldsDirty) return;
         document.getElementById('metaTitle').value = metadata.title || '';
         document.getElementById('metaArtist').value = metadata.artist || '';
         document.getElementById('metaAlbum').value = metadata.album || '';

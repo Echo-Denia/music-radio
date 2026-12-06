@@ -8,6 +8,7 @@ import { startServer, stopServer, getHostPort, registerPlayerManager } from './a
 import { RemotePlayerClient } from './remoteClient';
 import { PlayPreferenceLevel, Track } from './types';
 import { getPreferenceLevels } from './playPreferenceStore';
+import { registerMcpProvider } from './mcpProvider';
 
 let playerManager: PlayerManager;
 let musicLibraryProvider: MusicLibraryProvider;
@@ -61,6 +62,8 @@ async function activateHostMode(context: vscode.ExtensionContext) {
     playerManager = new PlayerManager(context);
     registerPlayerManager(playerManager);
     musicLibraryProvider = new MusicLibraryProvider(playerManager, context.extensionUri);
+
+    context.subscriptions.push(registerMcpProvider(context));
 
     const libraryView = vscode.window.registerTreeDataProvider(
         'music-radio-library',

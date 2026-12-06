@@ -2,7 +2,7 @@
   "name": "music-radio",
   "displayName": "music-radio",
   "description": "A music player with real-time lyrics display for VSCode",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "publisher": "Echo-Denia",
   "icon": "media/marketplace-icon.png",
   "repository": {
@@ -29,6 +29,12 @@
     "ui"
   ],
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "music-radio",
+        "label": "Music Radio"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {

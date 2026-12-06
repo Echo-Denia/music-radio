@@ -230,6 +230,10 @@ export class PlayerManager {
         metadataCache.clear();
     }
 
+    invalidateMetadata(filePath: string): void {
+        metadataCache.delete(filePath);
+    }
+
     async reloadMusicFolder(folderPath: string): Promise<void> {
         if (!this.musicFolders.includes(folderPath)) {
             return;
@@ -519,6 +523,11 @@ export class PlayerManager {
 
     clearHistory(): void {
         this.history = [];
+        this._onDidChange.fire('playlistChange');
+    }
+
+    clearQueue(): void {
+        this.queue = [];
         this._onDidChange.fire('playlistChange');
     }
 

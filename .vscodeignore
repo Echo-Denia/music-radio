@@ -3,6 +3,9 @@
 .github/**
 src/**
 node_modules/**
+.kilo/**
+**/__pycache__/**
+**/*.pyc
 .gitignore
 **/tsconfig.json
 **/.eslintrc.json

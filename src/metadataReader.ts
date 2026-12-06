@@ -290,11 +290,12 @@ async function ffprobeTrack(filePath: string): Promise<FfprobeResult | null> {
 
                 if (data.streams) {
                     for (const stream of data.streams) {
-                        if (stream.codec_type === 'video' ||
+                        const isCoverStream = stream.disposition?.attached_pic === 1 ||
                             stream.codec_name === 'mjpeg' ||
                             stream.codec_name === 'png' ||
-                            stream.codec_name === 'jpg') {
-                            if (stream.width && stream.height && stream.width < 2000 && stream.height < 2000) {
+                            stream.codec_name === 'jpg';
+                        if (stream.codec_type === 'video' || isCoverStream) {
+                            if (stream.width && stream.height) {
                                 result.hasCoverArt = true;
                             }
                         }

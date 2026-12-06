@@ -409,6 +409,7 @@ export class PlayerWebviewPanel {
                         if (message.metadata.title) { saveTrack.title = message.metadata.title; }
                         if (message.metadata.artist) { saveTrack.artist = message.metadata.artist; }
                         if (message.metadata.album) { saveTrack.album = message.metadata.album; }
+                        this.playerManager.invalidateMetadata(saveTrack.filePath);
                         this._postState('trackChange');
                     } else {
                         vscode.window.showErrorMessage('Failed to save metadata.');
