@@ -19,6 +19,7 @@ export interface Track {
 export interface LyricsLine {
     time: number;
     text: string;
+    romaji?: string;
     translation?: string;
 }
 

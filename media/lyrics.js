@@ -23,7 +23,10 @@
 
         lyrics.lines.forEach(function (line, index) {
             html += '<div class="lyric-line" data-index="' + index + '" data-time="' + line.time + '">';
-            html += escapeHtml(line.text);
+            html += '<div class="lyric-original">' + escapeHtml(line.text) + '</div>';
+            if (line.romaji) {
+                html += '<div class="lyric-romaji">' + escapeHtml(line.romaji) + '</div>';
+            }
             if (line.translation) {
                 html += '<div class="lyric-translation">' + escapeHtml(line.translation) + '</div>';
             }

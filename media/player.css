@@ -339,6 +339,18 @@ body {
   opacity: 0.6;
 }
 
+.lyrics-lines .lyric-original {
+  line-height: 1.4;
+}
+
+.lyrics-lines .lyric-romaji {
+  font-size: 10px;
+  color: var(--text-secondary);
+  margin-top: 1px;
+  opacity: 0.85;
+  font-style: italic;
+}
+
 .lyrics-lines .lyric-translation {
   font-size: 10px;
   color: var(--text-secondary);
@@ -346,6 +358,7 @@ body {
   opacity: 0.8;
 }
 
+.lyrics-lines .lyric-line.active .lyric-romaji,
 .lyrics-lines .lyric-line.active .lyric-translation {
   color: var(--accent);
   opacity: 0.8;

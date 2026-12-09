@@ -292,6 +292,8 @@ CONFIG_TEMPLATE: Dict[str, Any] = {
         "manual_language": None,
         # True=instrumental, False=has lyrics, None=auto-detect
         "manual_is_instrumental": None,
+        # Japanese songs output trilingual (JP/romaji/ZH)
+        "enable_trilingual": True,
     },
     # ---- LLM Translation API Configuration (OpenAI Compatible) ----
     # Set via environment variables: LLM_API_KEY, LLM_ENDPOINT, LLM_MODEL
@@ -321,6 +323,19 @@ CONFIG_TEMPLATE: Dict[str, Any] = {
             "max_tokens": 8000,
             "temperature": 0.7,
         },
+        # ---- Groq Whisper transcription API (via 11435 proxy, reuse llm.api_key) ----
+        "whisper": {
+            "enabled": False,  # True: use Groq Whisper as final transcription (fallback local)
+            "compare_quality": True,  # True: run local + API in parallel for quality comparison
+            "api_key": None,  # None: reuse api.llm.api_key
+            "endpoint": "http://127.0.0.1:11435/v1/audio/transcriptions",
+            "provider": "groq",
+            "model": "whisper-large-v3-turbo",
+            "response_format": "verbose_json",
+            "temperature": 0.0,
+            "timeout": 600,
+            "prompt": "",
+        },
     },
     # ---- Cover Art Configuration ----
     "cover": {
@@ -339,6 +354,9 @@ DEMUCS_CONFIG = CONFIG_TEMPLATE["demucs"]
 MODEL_CONFIGS = CONFIG_TEMPLATE["translation_models"]
 WHISPER_MODELS = CONFIG_TEMPLATE["whisper_models"]
 SUPPORTED_AUDIO_EXTENSIONS = CONFIG_TEMPLATE["audio_extensions"]
+PROCESSING_CONFIG = CONFIG_TEMPLATE["processing"]
+WHISPER_API_CONFIG = CONFIG_TEMPLATE["api"]["whisper"]
+LLM_API_CONFIG = CONFIG_TEMPLATE["api"]["llm"]
 
 
 # ============================================================================
@@ -422,6 +440,11 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     _maybe_set(llm, "endpoint", _env("LLM_ENDPOINT"))
     _maybe_set(llm, "model", _env("LLM_MODEL"))
 
+    whisper_api = config["api"]["whisper"]
+    _maybe_set(whisper_api, "api_key", _env("WHISPER_API_KEY"))
+    _maybe_set(whisper_api, "endpoint", _env("WHISPER_ENDPOINT"))
+    _maybe_set(whisper_api, "model", _env("WHISPER_MODEL"))
+
     vad_cfg = config["vad"]
     _maybe_set(vad_cfg, "local_path", _env("VAD_LOCAL_PATH"))
 
@@ -431,12 +454,16 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     # Update module-level aliases
     global MULTI_GPU_CONFIG, VAD_MODEL_CONFIG, DEMUCS_CONFIG, MODEL_CONFIGS
     global WHISPER_MODELS, SUPPORTED_AUDIO_EXTENSIONS
+    global PROCESSING_CONFIG, WHISPER_API_CONFIG, LLM_API_CONFIG
     MULTI_GPU_CONFIG = config["gpu"]
     VAD_MODEL_CONFIG = config["vad"]
     DEMUCS_CONFIG = config["demucs"]
     MODEL_CONFIGS = config["translation_models"]
     WHISPER_MODELS = config["whisper_models"]
     SUPPORTED_AUDIO_EXTENSIONS = config["audio_extensions"]
+    PROCESSING_CONFIG = config["processing"]
+    WHISPER_API_CONFIG = config["api"]["whisper"]
+    LLM_API_CONFIG = config["api"]["llm"]
 
     # Set HF_ENDPOINT if configured
     hf_endpoint = demucs_cfg.get("hf_endpoint") or vad_cfg.get("hf_mirror")
@@ -850,6 +877,7 @@ def _build_segments_from_trilingual(
     for ts, text in lyrics_data:
         parts = text.split("\n", 2)
         orig = parts[0] if len(parts) >= 1 else ""
+        romaji = parts[1] if len(parts) >= 2 else ""
         trans = (
             parts[2] if len(parts) >= 3 else (parts[1] if len(parts) >= 2 else parts[0])
         )
@@ -858,6 +886,7 @@ def _build_segments_from_trilingual(
                 "start": ts / 1000.0,
                 "end": ts / 1000.0 + 3.0,
                 "original_text": orig.strip(),
+                "romaji_text": romaji.strip(),
                 "translated_text": trans.strip(),
             }
         )
@@ -876,17 +905,24 @@ def _build_segments_from_bilingual(
     """Build segments from bilingual lyrics."""
     segments = []
     for ts, text in lyrics_data:
-        if "\n" in text:
-            parts = text.split("\n", 1)
-            orig, trans = parts[0], parts[1]
+        parts = text.split("\n")
+        orig = parts[0].strip() if parts else ""
+        romaji = ""
+        trans = ""
+        if len(parts) >= 3:
+            romaji = parts[1].strip()
+            trans = parts[2].strip()
+        elif len(parts) == 2:
+            trans = parts[1].strip()
         else:
-            orig = trans = text
+            trans = orig
         segments.append(
             {
                 "start": ts / 1000.0,
                 "end": ts / 1000.0 + 3.0,
-                "original_text": orig.strip(),
-                "translated_text": trans.strip(),
+                "original_text": orig,
+                "romaji_text": romaji,
+                "translated_text": trans,
             }
         )
     return {
@@ -956,6 +992,16 @@ def check_and_process_existing_lyrics(
                     return _build_segments_from_trilingual(lyrics_data, "sylt_trilingual")
                 else:
                     logger.info("Found bilingual SYLT")
+                    if PROCESSING_CONFIG.get("enable_trilingual", True) and is_japanese_lyrics(
+                        lyrics_data, detected_lang=detected_lang,
+                        filename=os.path.basename(audio_path),
+                    ):
+                        logger.info("Bilingual SYLT is Japanese, adding romaji")
+                        lyrics_data = add_romaji_to_lyrics_data(
+                            lyrics_data, detected_lang=detected_lang,
+                            filename=os.path.basename(audio_path),
+                        )
+                        return _build_segments_from_trilingual(lyrics_data, "sylt_trilingual_added")
                     return _build_segments_from_bilingual(lyrics_data, "sylt_bilingual")
             else:
                 logger.info("Monolingual SYLT, needs translation")
@@ -979,6 +1025,16 @@ def check_and_process_existing_lyrics(
                         if is_tri:
                             return _build_segments_from_trilingual(lyrics_data, "uslt_trilingual")
                         else:
+                            if PROCESSING_CONFIG.get("enable_trilingual", True) and is_japanese_lyrics(
+                                lyrics_data, detected_lang=detected_lang,
+                                filename=os.path.basename(audio_path),
+                            ):
+                                logger.info("Bilingual USLT is Japanese, adding romaji")
+                                lyrics_data = add_romaji_to_lyrics_data(
+                                    lyrics_data, detected_lang=detected_lang,
+                                    filename=os.path.basename(audio_path),
+                                )
+                                return _build_segments_from_trilingual(lyrics_data, "uslt_trilingual_added")
                             return _build_segments_from_bilingual(lyrics_data, "uslt_bilingual")
                     else:
                         return process_lyrics_with_translation(
@@ -1618,6 +1674,83 @@ def process_lyrics_with_translation(
         "is_bilingual": True,
         "source": "translated",
     }
+
+
+# ============================================================================
+# Romaji Trilingual Enhancement
+# ============================================================================
+
+
+def _apply_romaji_to_segments(
+    result: Dict[str, Any],
+    detected_lang: Optional[str],
+    filename: Optional[str] = None,
+    artist: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Inject romaji into Japanese translation results, producing trilingual segments.
+
+    Segment structure becomes:
+      original_text = Japanese
+      romaji_text   = romaji (new)
+      translated_text = Chinese
+    """
+    segments = result.get("segments", []) if result else []
+    if not segments:
+        return result
+
+    for seg in segments:
+        orig = (seg.get("original_text") or "").strip()
+        romaji = (seg.get("romaji_text") or "").strip()
+        if romaji:
+            continue
+        if not orig:
+            continue
+        if _KANA_RE.search(orig):
+            try:
+                seg["romaji_text"] = get_romaji(orig)
+            except Exception as e:
+                logger.warning(f"Romaji generation failed [{orig}]: {e}")
+                seg["romaji_text"] = ""
+
+    result["is_trilingual"] = True
+    result["romaji_added"] = True
+    result["segments"] = segments
+    return result
+
+
+def add_romaji_to_lyrics_data(
+    lyrics_data: List[Tuple[int, str]],
+    detected_lang: Optional[str] = None,
+    filename: Optional[str] = None,
+    artist: Optional[str] = None,
+) -> List[Tuple[int, str]]:
+    """Generate romaji per line for (ts, text) lyrics.
+
+    ``text`` may be "JP\\nZH" (bilingual) or "JP" (monolingual); output is
+    "JP\\nromaji\\nZH" or "JP\\nromaji". Non-Japanese input is returned as-is.
+    """
+    if not is_japanese_lyrics(
+        lyrics_data, detected_lang=detected_lang, filename=filename, artist=artist
+    ):
+        return lyrics_data
+
+    out = []
+    for ts, text in lyrics_data:
+        lines = (text or "").split("\n")
+        orig = lines[0].strip() if lines else ""
+        if not _KANA_RE.search(orig):
+            out.append((ts, text))
+            continue
+        try:
+            romaji = get_romaji(orig)
+        except Exception:
+            romaji = ""
+        if len(lines) >= 2:
+            new_text = f"{orig}\n{romaji}\n{'\n'.join(lines[1:])}".rstrip("\n")
+        else:
+            new_text = f"{orig}\n{romaji}"
+        out.append((ts, new_text))
+    return out
 
 
 # ============================================================================
@@ -2803,36 +2936,55 @@ def transcribe_and_translate_with_lang(
 
         # ---- Whisper transcription ----
         logger.info("Step 2: Whisper lyric recognition")
-        whisper_model = load_whisper_model(whisper_model_size, device)
-        whisper_options = {
-            "language": detected_lang,
-            "task": "transcribe",
-            "fp16": True,
-            "verbose": False,
-            "temperature": [0.0, 0.2, 0.4, 0.6, 0.8],
-            "best_of": 5,
-            "beam_size": 5,
-            "patience": 1.0,
-            "condition_on_previous_text": False,
-            "compression_ratio_threshold": 5.0,
-            "logprob_threshold": None,
-            "no_speech_threshold": 0.2,
-            "suppress_tokens": "",
-            "initial_prompt": "歌詞",
-        }
 
-        logger.info(f"VAD smart-segmented transcription: {vocal_audio}")
-        vad_whisper_options = dict(whisper_options)
-        vad_whisper_options["no_speech_threshold"] = 1
-        vad_whisper_options.pop("initial_prompt", None)
-        transcription = _transcribe_vad_guided(
-            whisper_model, vocal_audio, vad_whisper_options,
-            vad_pipeline=_get_vad_pipeline(),
+        # Comprehensive Japanese detection (lyrics text / whisper lang / artist / title)
+        _filename = os.path.basename(audio_path)
+        _artist = None
+        try:
+            _m = MutagenFile(audio_path)
+            if _m is not None and getattr(_m, "tags", None):
+                _raw = _m.tags.get("artist") or _m.tags.get("TPE1")
+                if _raw is not None:
+                    if hasattr(_raw, "text"):
+                        _raw = _raw.text
+                    if isinstance(_raw, (list, tuple)):
+                        _raw = _raw[0] if _raw else None
+                    _artist = str(_raw) if _raw else None
+        except Exception:
+            _artist = None
+
+        _is_jp = is_japanese_lyrics(
+            lyrics_data=None,
+            detected_lang=detected_lang,
+            filename=_filename,
+            artist=_artist,
         )
 
-        del whisper_model
-        cleanup_gpu()
-        _release_vad_pipeline()
+        _whisper_cfg = WHISPER_API_CONFIG
+        _use_groq = bool(_whisper_cfg.get("enabled", False))
+        _compare_q = bool(_whisper_cfg.get("compare_quality", False))
+
+        transcription = None
+        _qinfo = None
+        if _use_groq and _is_jp:
+            logger.info("Japanese song and Groq Whisper enabled: dual-thread transcription (local+API)")
+            transcription, _qinfo = transcribe_dual_thread(
+                vocal_audio, whisper_model_size, device, vad_model_path, detected_lang,
+                whisper_api_config=_whisper_cfg, compare_quality=_compare_q,
+            )
+            if _qinfo:
+                logger.info(
+                    "Dual-thread transcription quality: "
+                    f"winner={_qinfo.get('winner')}, "
+                    f"local_chars={_qinfo.get('local_chars')}, "
+                    f"groq_chars={_qinfo.get('groq_chars')}, "
+                    f"groq_error={_qinfo.get('groq_error')}"
+                )
+        else:
+            logger.info(f"VAD smart-segmented transcription (local Whisper): {vocal_audio}")
+            transcription = transcribe_local_vad_guided(
+                vocal_audio, whisper_model_size, device, vad_model_path, detected_lang,
+            )
 
         # Clean up Demucs temp files
         if (
@@ -2851,12 +3003,20 @@ def transcribe_and_translate_with_lang(
                 lyrics_data = [
                     (int(seg["start"] * 1000), seg["text"]) for seg in raw_segments
                 ]
-                return translate_with_llm_api(
+                result = translate_with_llm_api(
                     lyrics_data, llm_api_config, audio_path, local_model_dir,
                 )
-            return translate_with_local_model_multi_gpu(
-                transcription, detected_lang, local_model_dir, device,
-            )
+            else:
+                result = translate_with_local_model_multi_gpu(
+                    transcription, detected_lang, local_model_dir, device,
+                )
+
+            # Japanese trilingual enhancement: insert romaji between JP and ZH
+            if _is_jp and result and PROCESSING_CONFIG.get("enable_trilingual", True):
+                result = _apply_romaji_to_segments(
+                    result, detected_lang, _filename, _artist
+                )
+            return result
         else:
             segments = [
                 {
@@ -3012,13 +3172,22 @@ def format_time(seconds: float) -> str:
 def create_lrc_content(
     segments: List[Dict[str, Any]], bilingual: bool = False, original_lang: str = "ja"
 ) -> str:
-    """Generate LRC content from segments. Bilingual mode concatenates original+translation."""
+    """Generate LRC content from segments. Bilingual concatenates original+translation;
+    trilingual concatenates original+romaji+translation."""
     lrc_lines = []
     for segment in segments:
         start_time = format_time(segment["start"])
         if bilingual and "original_text" in segment:
-            bilingual_text = f"{segment['original_text']}\n{segment['translated_text']}"
-            lrc_lines.append(f"[{start_time}]{bilingual_text}")
+            if segment.get("romaji_text"):
+                trilingual_text = (
+                    f"{segment['original_text']}\n"
+                    f"{segment['romaji_text']}\n"
+                    f"{segment['translated_text']}"
+                )
+                lrc_lines.append(f"[{start_time}]{trilingual_text}")
+            else:
+                bilingual_text = f"{segment['original_text']}\n{segment['translated_text']}"
+                lrc_lines.append(f"[{start_time}]{bilingual_text}")
         else:
             lrc_lines.append(f"[{start_time}]{segment['translated_text']}")
     return "\n".join(lrc_lines)
@@ -3263,9 +3432,19 @@ def embed_sylt_and_uslt(
         for segment in segments:
             ts = int(segment["start"] * 1000)
             if "original_text" in segment and "translated_text" in segment:
-                lyrics_data.append(
-                    (ts, f"{segment['original_text']}\n{segment['translated_text']}")
-                )
+                if segment.get("romaji_text"):
+                    lyrics_data.append(
+                        (
+                            ts,
+                            f"{segment['original_text']}\n"
+                            f"{segment['romaji_text']}\n"
+                            f"{segment['translated_text']}",
+                        )
+                    )
+                else:
+                    lyrics_data.append(
+                        (ts, f"{segment['original_text']}\n{segment['translated_text']}")
+                    )
             else:
                 lyrics_data.append((ts, segment["translated_text"]))
     else:
@@ -4396,6 +4575,100 @@ def chek_japanese(text: str) -> Optional[re.Match]:
     return text_check.search(text)
 
 
+_HIRAGANA_RE = re.compile(r"[\u3040-\u309f]")
+_KATAKANA_RE = re.compile(r"[\u30a0-\u30ff\u31f0-\u31ff]")
+_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]")
+
+
+def count_kana(text: str) -> int:
+    """Count Japanese kana characters (hiragana + katakana)."""
+    return len(_KANA_RE.findall(text or ""))
+
+
+def detect_japanese_from_text(text: str) -> float:
+    """Comprehensive detection of Japanese lyrics from text, returns confidence 0.0-1.0.
+
+    Signals (weighted, combined):
+      1. Hiragana count (strong signal)
+      2. Katakana presence (unique to Japanese)
+      3. Kana ratio over text length
+      4. Japanese particles (は/を/が/に/で/と/も/へ/の/から ...)
+    Kanji-only text is treated as Chinese (score 0), avoiding misdetection.
+    """
+    text = text or ""
+    if not text.strip():
+        return 0.0
+
+    score = 0.0
+    hira = len(_HIRAGANA_RE.findall(text))
+    kata = len(_KATAKANA_RE.findall(text))
+    kanji = len(_KANJI_RE.findall(text))
+    total = len(text)
+
+    if hira >= 2:
+        score += 0.45
+        if hira >= 5:
+            score += 0.15
+    # Katakana is Japanese-exclusive (foreign words/onomatopoeia); Chinese rarely uses it
+    if kata >= 1:
+        score += 0.4
+        if kata >= 3:
+            score += 0.2
+    kana_ratio = (hira + kata) / total if total else 0
+    if hira >= 2 and kana_ratio >= 0.2:
+        score += 0.15
+    particles = re.findall(r"は|を|が|に|で|と|も|へ|の|から|まで|より|だけ|しか", text)
+    if len(particles) >= 2:
+        score += 0.1
+
+    if hira == 0 and kata == 0 and kanji > 0:
+        score = 0.0
+
+    return min(score, 1.0)
+
+
+_JAPANESE_HINTS_RE = re.compile(
+    r"君|僕|私|あなた|キミ|ボク|ワタシ|心|こころ|夢|ゆめ|愛|あい|恋|こい|"
+    r"空|そら|海|うみ|星|ほし|夜|よる|月|つき|光|ひかり|風|かぜ|花|はな|"
+    r"歌|うた|涙|なみだ|笑|えがお|時|とき|季節|きせつ|想い|おもい|"
+    r"明日|あした|今日|きょう|未来|みらい|永遠|えいえん|世界|せかい"
+)
+
+
+def is_japanese_lyrics(
+    lyrics_data: Optional[List[Tuple[int, str]]] = None,
+    detected_lang: Optional[str] = None,
+    filename: Optional[str] = None,
+    artist: Optional[str] = None,
+) -> bool:
+    """Comprehensive detection of whether a song is Japanese.
+
+    Signals (any hit -> Japanese):
+      1. detected_lang == 'ja'
+      2. Lyrics text score >= 0.6
+      3. Filename/artist contains Japanese kana
+      4. Japanese lyric hints + kana present
+    """
+    if detected_lang == "ja":
+        return True
+
+    if lyrics_data:
+        sample_texts = [txt for _, txt in lyrics_data[:30] if txt]
+        if sample_texts:
+            full = "\n".join(sample_texts)
+            if detect_japanese_from_text(full) >= 0.6:
+                return True
+            if _KANA_RE.search(full) and len(_JAPANESE_HINTS_RE.findall(full)) >= 2:
+                return True
+
+    name_hint = " ".join(x or "" for x in (filename, artist))
+    if name_hint and _KANA_RE.search(name_hint):
+        return True
+
+    return False
+
+
 def add_romaji(list_audio_file_lyrics: list) -> list:
     """Add romaji to Japanese lyrics; skips if already contains romaji."""
     pattern = r"\[\d{1,2}:\d{2}(?:\.\d{2,3})?\]|\[\d{1,2}:\d{2}:\d{2,3}\]"
@@ -4438,6 +4711,219 @@ def get_romaji(text: str) -> str:
     result = kks.convert(text)
     romaji_text = " ".join([item["hepburn"] for item in result])
     return romaji_text
+
+
+# ============================================================================
+# Groq Whisper Transcription API (via 11435 proxy, reuse llm.api_key)
+# ============================================================================
+
+
+def transcribe_with_groq_whisper(
+    audio_path: str,
+    whisper_api_config: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    language: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Transcribe audio via Groq Whisper API (multipart/form-data).
+
+    Returns a dict similar to local whisper.transcribe:
+      {"text": str, "segments": [{"start","end","text"}, ...], "language": str}
+    Raises on error (caller falls back to local).
+    """
+    cfg = whisper_api_config or WHISPER_API_CONFIG
+    endpoint = cfg.get("endpoint", "http://127.0.0.1:11435/v1/audio/transcriptions")
+    model = cfg.get("model", "whisper-large-v3-turbo")
+    timeout = cfg.get("timeout", 600)
+    key = api_key or cfg.get("api_key") or LLM_API_CONFIG.get("api_key")
+
+    if not key:
+        raise ValueError("Groq Whisper missing api_key")
+
+    with open(audio_path, "rb") as f:
+        files = {"file": (os.path.basename(audio_path), f, "audio/wav")}
+        data = {"model": model}
+        if language and language not in ("nn", "unknown"):
+            data["language"] = language
+        if cfg.get("response_format"):
+            data["response_format"] = cfg["response_format"]
+        if cfg.get("temperature") is not None:
+            data["temperature"] = str(cfg["temperature"])
+        if cfg.get("prompt"):
+            data["prompt"] = cfg["prompt"]
+
+        logger.info(f"Calling Groq Whisper ({model}): {audio_path}")
+        resp = requests.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {key}"},
+            files=files,
+            data=data,
+            timeout=timeout,
+        )
+
+    if resp.status_code != 200:
+        raise Exception(f"Groq Whisper request failed: {resp.status_code} {resp.text[:300]}")
+
+    result = resp.json()
+    text = result.get("text", "")
+    segments = []
+    for seg in result.get("segments", []):
+        segments.append(
+            {
+                "start": float(seg.get("start", 0)),
+                "end": float(seg.get("end", 0)),
+                "text": str(seg.get("text", "")).strip(),
+            }
+        )
+    return {
+        "text": text,
+        "segments": segments,
+        "language": result.get("language", language or "unknown"),
+    }
+
+
+def transcribe_local_vad_guided(
+    audio_path: str,
+    whisper_model_size: str,
+    device: Optional[str],
+    vad_model_path: Optional[str] = None,
+    detected_lang: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Local Whisper + VAD-guided transcription (shared by dual-thread/compare).
+
+    Returns {"text", "segments", "language"}.
+    """
+    whisper_model = load_whisper_model(whisper_model_size, device)
+    whisper_options = {
+        "language": detected_lang,
+        "task": "transcribe",
+        "fp16": True,
+        "verbose": False,
+        "temperature": [0.0, 0.2, 0.4, 0.6, 0.8],
+        "best_of": 5,
+        "beam_size": 5,
+        "patience": 1.0,
+        "condition_on_previous_text": False,
+        "compression_ratio_threshold": 5.0,
+        "logprob_threshold": None,
+        "no_speech_threshold": 0.2,
+        "suppress_tokens": "",
+        "initial_prompt": "歌詞",
+    }
+    vad_whisper_options = dict(whisper_options)
+    vad_whisper_options["no_speech_threshold"] = 1
+    vad_whisper_options.pop("initial_prompt", None)
+
+    try:
+        transcription = _transcribe_vad_guided(
+            whisper_model, audio_path, vad_whisper_options,
+            vad_pipeline=_get_vad_pipeline(),
+        )
+    finally:
+        del whisper_model
+        cleanup_gpu()
+        _release_vad_pipeline()
+
+    return {
+        "text": transcription.get("text", ""),
+        "segments": transcription.get("segments", []),
+        "language": transcription.get("language", detected_lang or "unknown"),
+    }
+
+
+def _pick_best_transcription(
+    local: Dict[str, Any], remote: Dict[str, Any]
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Compare local vs Groq transcription quality and return the better one."""
+    local_chars = len(local.get("text", "").strip())
+    remote_chars = len(remote.get("text", "").strip())
+
+    info = {"local_chars": local_chars, "groq_chars": remote_chars, "winner": None}
+
+    if remote_chars == 0 and local_chars > 0:
+        info["winner"] = "local"
+        return local, info
+    if local_chars == 0 and remote_chars > 0:
+        info["winner"] = "groq"
+        return remote, info
+
+    if remote_chars >= local_chars * 1.15:
+        info["winner"] = "groq"
+        return remote, info
+    if local_chars >= remote_chars * 1.20:
+        info["winner"] = "local"
+        return local, info
+    info["winner"] = "groq" if remote_chars >= local_chars else "local"
+    return (remote if remote_chars >= local_chars else local), info
+
+
+def transcribe_dual_thread(
+    audio_path: str,
+    whisper_model_size: str,
+    device: Optional[str],
+    vad_model_path: Optional[str] = None,
+    detected_lang: Optional[str] = None,
+    whisper_api_config: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    compare_quality: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Dual-thread transcription: local GPU Whisper + Groq Whisper API in parallel.
+
+    At most two threads run simultaneously (local GPU + API).
+    When compare_quality=True, both results are compared.
+    """
+    if not whisper_api_config:
+        whisper_api_config = WHISPER_API_CONFIG
+
+    local_result: List[Optional[Dict[str, Any]]] = [None]
+    remote_result: List[Optional[Dict[str, Any]]] = [None]
+    remote_error: List[Optional[str]] = [None]
+
+    def run_local() -> None:
+        try:
+            local_result[0] = transcribe_local_vad_guided(
+                audio_path, whisper_model_size, device, vad_model_path, detected_lang
+            )
+        except Exception as e:
+            logger.error(f"Local Whisper transcription failed: {e}")
+            local_result[0] = None
+
+    def run_remote() -> None:
+        try:
+            remote_result[0] = transcribe_with_groq_whisper(
+                audio_path, whisper_api_config, api_key, detected_lang
+            )
+        except Exception as e:
+            logger.error(f"Groq Whisper transcription failed: {e}")
+            remote_error[0] = str(e)
+
+    t1 = threading.Thread(target=run_local, daemon=True)
+    t2 = threading.Thread(target=run_remote, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    local = local_result[0]
+    remote = remote_result[0]
+
+    if local is None and remote is None:
+        raise Exception(f"Both local and Groq Whisper failed: {remote_error[0] or 'unknown'}")
+
+    if local is None:
+        return remote, {"winner": "groq", "local_error": None, "groq_chars": len(remote["text"])}
+    if remote is None:
+        return local, {"winner": "local", "groq_error": remote_error[0], "local_chars": len(local["text"])}
+
+    if compare_quality:
+        best, info = _pick_best_transcription(local, remote)
+        info["groq_error"] = None
+        return best, info
+
+    return remote, {
+        "winner": "groq",
+        "local_chars": len(local["text"]),
+        "groq_chars": len(remote["text"]),
+    }
 
 
 def generate_lrc_from_audio_romaji(audio_path: str) -> Optional[str]:
