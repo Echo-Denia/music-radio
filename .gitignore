@@ -6,3 +6,6 @@ out/
 script/API_*.py
 script/deal_*.py
 .kilo
+
+# 脱敏配置：真实配置（含本机路径/API Key）不提交，模板 config.example.py 保留
+script/config.py

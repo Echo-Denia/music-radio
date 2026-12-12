@@ -12,3 +12,6 @@ node_modules/**
 **/*.map
 **/*.ts
 esbuild.js
+
+# 脱敏：真实配置（含本机路径/API Key）不打包进 .vsix
+script/config.py

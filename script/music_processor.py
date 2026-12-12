@@ -1,90 +1,23 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-Music File Processing Toolkit -- Lyric Recognition, Translation & Embedding Pipeline
-====================================================================================
+音乐文件处理工具 —— 歌词识别、翻译、嵌入一体化流水线。
 
-A comprehensive music file processing tool that handles the full pipeline of
-audio processing, including: format conversion, vocal separation, speech
-recognition, translation, and lyric embedding.
-
-Features
---------
-- **Format Conversion**: M4A -> MP3 conversion (320kbps) via ffmpeg
-- **MP3 Header Repair**: Automatic detection and repair of corrupted MP3 headers
-- **Multi-GPU Support**: DataParallel / model-parallel strategies for acceleration
-- **Vocal Separation**: Demucs-based high-quality vocal isolation
-- **VAD Smart Segmentation**: pyannote / webrtcvad dual-engine voice activity detection
-- **Speech Recognition**: Whisper-based lyric transcription with hallucination fallback
-- **Language Detection**: Auto-detect language via Whisper + regex heuristics
-- **Translation Engines**:
-  - Local NLLB-200 / M2M100 models for offline translation
-  - OpenAI-compatible LLM API for context-aware translation
-- **Lyric Embedding**: MP3 (ID3v2.3 SYLT+USLT) / FLAC (Vorbis Comments) with chapter navigation
-- **Cover Art**: Automatic matching and embedding of album covers
-- **Romaji Generation**: Automatic generation of Japanese romaji (romanization)
-- **File Integrity**: Detection, directory comparison, MP3-FLAC matching & migration
-- **Pure Instrumental Handling**: Auto-detection and tagging of instrumental tracks
-
-Modes Overview
---------------
-+------+------------------------------------+------------------------------------------+
-| Mode | Name                               | Description                              |
-+======+====================================+==========================================+
-| 1    | Video -> Audio                     | Convert MP4 video to MP3 audio           |
-+------+------------------------------------+------------------------------------------+
-| 2    | Process Lyrics                     | Full pipeline: recognition, translation, |
-|      |                                    | embed lyrics + cover art                 |
-+------+------------------------------------+------------------------------------------+
-| 3    | Verify File Integrity              | Check audio file for corruption          |
-+------+------------------------------------+------------------------------------------+
-| 4    | Merge Audio/Video                  | Combine MP3 audio with MP4 video         |
-+------+------------------------------------+------------------------------------------+
-| 5    | Compare Directories                | Find missing files between two dirs      |
-+------+------------------------------------+------------------------------------------+
-| 6    | File Integrity Check               | Check cover art & metadata completeness  |
-+------+------------------------------------+------------------------------------------+
-| 7    | Japanese -> Romaji                 | Add romaji (romanization) to lyrics      |
-+------+------------------------------------+------------------------------------------+
-| 8    | View Embedded Lyrics               | Display embedded lyrics in audio file    |
-+------+------------------------------------+------------------------------------------+
-| 9    | MP3<->FLAC Match & Migrate         | Fuzzy-match MP3 to FLAC, replace old     |
-+------+------------------------------------+------------------------------------------+
-
-Configuration
--------------
-All sensitive configurations (paths, API keys) should be set via environment
-variables or a ``config.yaml`` file. No hardcoded paths or API keys are present.
-
-1. **Environment variables**: Set variables like ``MUSIC_BASE_DIR``,
-   ``LLM_API_KEY``, etc. before running.
-
-2. **Config file**: Create a ``config.yaml`` alongside this script with your
-   settings. Example::
-
-        mode: 2
-        paths:
-            base_dir: /path/to/music
-            input_paths:
-                - /path/to/music/file.flac
-        processing:
-            whisper_model_size: large-v3
-
-3. **Command-line arguments**: Basic overrides via CLI flags.
-
-Dependencies
-------------
-See ``environment.yml`` for the full conda environment specification.
-
-License
--------
-MIT License
+功能覆盖:
+  - M4A→MP3 格式转换 / MP3 文件头修复
+  - 多 GPU 并行管理 (DataParallel / 模型并行)
+  - Demucs 人声分离 → Whisper 语音识别 → 翻译
+  - VAD 智能分段 (pyannote / webrtcvad 双引擎)
+  - 内嵌歌词读取 (SYLT / USLT / FLAC Vorbis)
+  - 外部歌词解析 (LRC / SRT / TXT)
+  - 翻译引擎: 本地 NLLB/M2M100 模型 + LLM API (OpenAI 兼容)
+  - 歌词嵌入: MP3(ID3v2.3) / FLAC(Vorbis)
+  - 封面自动匹配与嵌入
+  - 日文歌词罗马音自动生成
+  - 文件完整性检测 / 目录比对 / MP3-FLAC 匹配迁移
 """
 
 # ============================================================================
-# Standard Library Imports
+# 导入
 # ============================================================================
-import argparse
 import gc
 import json
 import logging
@@ -94,31 +27,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unicodedata
 import locale
-import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
-
-# ============================================================================
-# Third-Party Imports -- Audio / ML
-# ============================================================================
-import numpy as np
+import importlib
 import requests
-import torch
-import torch.nn as nn
-import torchaudio
-import webrtcvad
-import whisper
 import difflib
-import yaml
-
-# ============================================================================
-# Third-Party Imports -- Metadata / Tagging
-# ============================================================================
-from mutagen import File as MutagenFile
+from mutagen import File
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import (
     ID3,
@@ -133,457 +51,167 @@ from mutagen.id3 import (
 )
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4
-
-# ============================================================================
-# Third-Party Imports -- Japanese / Chinese Text Processing
-# ============================================================================
-from pykakasi import kakasi
 from send2trash import send2trash
-from tqdm import tqdm
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+
+class _LazyModule:
+    """惰性模块/属性代理：首次访问属性或调用时才真正 import。
+
+    用法：把 `torch` / `whisper` / `nn` 等裸名绑定到这类代理对象上，
+    函数内部的 `torch.cuda`、`whisper.load_model(...)` 会命中代理并触发
+    真实 import，从而避免 mode 3/5/6/8/9 等纯文件操作也拖入重型依赖。
+    """
+
+    __slots__ = ("_mod_name", "_attr", "_obj")
+
+    def __init__(self, mod_name, attr=None):
+        self._mod_name = mod_name
+        self._attr = attr
+        self._obj = None
+
+    def _load(self):
+        if self._obj is None:
+            module = importlib.import_module(self._mod_name)
+            self._obj = getattr(module, self._attr) if self._attr else module
+        return self._obj
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+    def __call__(self, *args, **kwargs):
+        return self._load()(*args, **kwargs)
+
+
+# 重型 ML 依赖的惰性代理：模块加载时不会 import，真正使用时才加载。
+torch = _LazyModule("torch")
+nn = _LazyModule("torch", "nn")
+torchaudio = _LazyModule("torchaudio")
+np = _LazyModule("numpy")
+webrtcvad = _LazyModule("webrtcvad")
+whisper = _LazyModule("whisper")
+kakasi = _LazyModule("pykakasi", "kakasi")
+tqdm = _LazyModule("tqdm", "tqdm")
+VoiceActivityDetection = _LazyModule(
+    "pyannote.audio.pipelines", "VoiceActivityDetection"
+)
+AutoTokenizer = _LazyModule("transformers", "AutoTokenizer")
+AutoModelForSeq2SeqLM = _LazyModule("transformers", "AutoModelForSeq2SeqLM")
+
+
+# Demucs 同样延迟加载（它内部会拉起 torch）。
+_demucs_api = None
+_demucs_error = None
+
+
+def _get_demucs_api():
+    global _demucs_api, _demucs_error
+    if _demucs_api is not None or _demucs_error is not None:
+        return _demucs_api
+    try:
+        from demucs import api as demucs_api
+
+        _demucs_api = demucs_api
+    except ImportError as e:
+        _demucs_error = e
+        _demucs_api = None
+    return _demucs_api
 
 # ============================================================================
-# Optional Imports -- Demucs (vocal separation)
-# ============================================================================
-try:
-    from demucs import api as demucs_api
-
-    DEMUCS_AVAILABLE = True
-except ImportError:
-    DEMUCS_AVAILABLE = False
-
-# ============================================================================
-# Optional Imports -- pyannote (VAD)
-# ============================================================================
-try:
-    from pyannote.audio.pipelines import VoiceActivityDetection
-
-    PYANNOTE_AVAILABLE = True
-except ImportError:
-    PYANNOTE_AVAILABLE = False
-
-# ============================================================================
-# Logging Configuration
+# 日志
 # ============================================================================
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
 
+# ============================================================================
+# 全局配置（从外挂 config.py 加载，脱敏后不再硬编码）
+# ============================================================================
+# 所有可调参数统一存放在同目录下的 config.py 中：模式、路径、GPU、VAD、Demucs、
+# 翻译/Whisper 模型、API、封面等。main() 入口和各功能模块均从这里读取。
+#
+# 使用方式：
+#   1. 本目录须存在 config.py（真实配置，已被 .gitignore 排除，不会被 git 提交）。
+#      若缺少 config.py，可复制脱敏模板生成：copy config.example.py config.py
+#   2. 修改配置只需编辑 config.py 后重新运行本脚本，无需改动主脚本。
+#   3. 如确实缺少 config.py，以下 import 会抛出 FileNotFoundError 提示补齐。
+from config import CONFIG
+
+# 模块级别名：各功能函数继续按原常量名读取同一份配置
+MULTI_GPU_CONFIG = CONFIG["gpu"]
+VAD_MODEL_CONFIG = CONFIG["vad"]
+DEMUCS_CONFIG = CONFIG["demucs"]
+MODEL_CONFIGS = CONFIG["translation_models"]
+WHISPER_MODELS = CONFIG["whisper_models"]
+SUPPORTED_AUDIO_EXTENSIONS = CONFIG["audio_extensions"]
+PROCESSING_CONFIG = CONFIG["processing"]
+WHISPER_API_CONFIG = CONFIG["api"]["whisper"]
+LLM_API_CONFIG = CONFIG["api"]["llm"]
 
 # ============================================================================
-# Default Configuration Template
-# ============================================================================
-# This dictionary defines ALL configurable parameters with their defaults.
-# Users MUST override these via environment variables or a config.yaml file.
-# NO hardcoded personal paths or API keys are present.
-# ============================================================================
-CONFIG_TEMPLATE: Dict[str, Any] = {
-    # ---- Mode Selection ----
-    # See the module docstring for mode descriptions.
-    "mode": 2,
-    # ---- Path Configuration ----
-    # All paths default to None -- users MUST provide them via env vars or config file.
-    "paths": {
-        # Base directory for music files (env: MUSIC_BASE_DIR)
-        "base_dir": None,
-        # Download directory (env: MUSIC_DOWNLOAD_DIR)
-        "download_dir": None,
-        # Directory for storing models (env: MUSIC_MODELS_DIR)
-        "models_dir": None,
-        # mode 1/3/4: working directory (defaults to download_dir)
-        "work_dir": None,
-        # mode 1/3/4: filename without extension
-        "work_filename": "",
-        # mode 1/3/4: audio format
-        "work_audio_format": "mp3",
-        # mode 2/7: list of input file/folder paths
-        "input_paths": [],
-        # mode 5: directory comparison paths
-        "compare_dir1": None,
-        "compare_dir2": None,
-        # mode 6: directory for music file integrity check
-        "check_dir": None,
-        # mode 8: file path for viewing embedded lyrics
-        "lyrics_file": None,
-        # mode 9: MP3/FLAC matching & migration paths
-        "mp3_folder": None,
-        "flac_folder": None,
-        "flac_output_folder": None,
-        "match_similarity_threshold": 0.5,
-    },
-    # ---- Multi-GPU Configuration ----
-    "gpu": {
-        "enabled": True,
-        # Strategy: "auto" / "data_parallel" / "model_parallel"
-        "strategy": "auto",
-        # GPU IDs to use: "all" or list of integers [0, 1, ...]
-        "gpu_ids": "all",
-        "chunk_size": 4,
-    },
-    # ---- VAD (Voice Activity Detection) Model ----
-    "vad": {
-        # Local path for pyannote segmentation model (download if None)
-        "local_path": None,
-        # HuggingFace mirror endpoint (env: HF_ENDPOINT)
-        "hf_mirror": "https://hf-mirror.com",
-        "model_name": "pyannote/segmentation",
-    },
-    # ---- Demucs Vocal Separation ----
-    "demucs": {
-        "enabled": True,
-        "model": "htdemucs_ft",
-        "device": "cuda",
-        "segment": None,
-        "shifts": 5,
-        "cleanup_temp": True,
-        # Local repository path for Demucs model
-        "local_repo": None,
-        # HuggingFace endpoint (env: HF_ENDPOINT)
-        "hf_endpoint": "https://hf-mirror.com",
-    },
-    # ---- Translation Model Configurations ----
-    "translation_models": {
-        "NLLB-200-3.3B": {
-            "is_nllb": True,
-            "lang_mapping": {
-                "ja": "jpn_Jpan",
-                "en": "eng_Latn",
-                "ko": "kor_Hang",
-                "zh": "zho_Hans",
-            },
-            "tgt_lang": "zho_Hans",
-            "chunk_size": 200,
-        },
-        "M2M100_418M": {
-            "is_nllb": False,
-            "lang_mapping": {"ja": "ja", "en": "en", "ko": "ko", "zh": "zh"},
-            "tgt_lang": "zh",
-            "chunk_size": 500,
-        },
-    },
-    # ---- Whisper Model Options ----
-    "whisper_models": {
-        "tiny": "Fastest, lowest accuracy",
-        "base": "Balanced speed and accuracy",
-        "small": "Good accuracy, moderate speed",
-        "medium": "High accuracy, slower",
-        "large": "Highest accuracy, slowest",
-        "large-v1": "Large model v1",
-        "large-v2": "Large model v2",
-        "large-v3": "Large model v3 (latest)",
-    },
-    # ---- Processing Settings ----
-    "processing": {
-        # Local path for pyannote VAD pipeline (env: VAD_MODEL_PATH)
-        "vad_model_path": None,
-        # Local directory for translation model (env: TRANSLATION_MODEL_DIR)
-        "local_model_dir": None,
-        # Whisper model size (env: WHISPER_MODEL_SIZE)
-        "whisper_model_size": "large-v3",
-        # Enable VAD for smart segmentation
-        "enable_vad": True,
-        # Translation mode: "llm" / "line_by_line" / "context"
-        "translation_mode": "line_by_line",
-        # If True, skip existing lyrics and force re-recognition + translation
-        "force_reprocess_lyrics": False,
-        # Manually specify language ("zh"/"ja"/"ko"/"en"), None for auto-detect
-        "manual_language": None,
-        # True=instrumental, False=has lyrics, None=auto-detect
-        "manual_is_instrumental": None,
-        # Japanese songs output trilingual (JP/romaji/ZH)
-        "enable_trilingual": True,
-    },
-    # ---- LLM Translation API Configuration (OpenAI Compatible) ----
-    # Set via environment variables: LLM_API_KEY, LLM_ENDPOINT, LLM_MODEL
-    "api": {
-        "llm": {
-            "api_key": None,
-            "endpoint": "http://127.0.0.1:11435/v1/chat/completions",
-            "provider": "openai",
-            "model": "gpt-3.5-turbo",
-            "prompt": (
-                "You are a line-by-line lyric translator. Your only task is to "
-                "translate user-provided lyrics line by line into Simplified Chinese.\n"
-                "Strictly follow these rules:\n"
-                "1. Input format: `[timestamp]original lyrics`. Output: "
-                "`[same timestamp]Chinese translation`. One-to-one correspondence.\n"
-                "2. Same number of lines in and out. Never add, delete, merge, "
-                "or split any line.\n"
-                "3. Timestamps must be copied verbatim. Do not alter, drop, "
-                "or reorder them.\n"
-                "4. Translate with the song's overall mood in mind. Keep the "
-                "rhythm and emotion. Chinese should sound natural and fluent.\n"
-                "5. Output translations only. No explanations, greetings, "
-                "questions, or extra text.\n"
-            ),
-            "response_format": None,
-            "timeout": 300,
-            "max_tokens": 8000,
-            "temperature": 0.7,
-        },
-        # ---- Groq Whisper transcription API (via 11435 proxy, reuse llm.api_key) ----
-        "whisper": {
-            "enabled": False,  # True: use Groq Whisper as final transcription (fallback local)
-            "compare_quality": True,  # True: run local + API in parallel for quality comparison
-            "api_key": None,  # None: reuse api.llm.api_key
-            "endpoint": "http://127.0.0.1:11435/v1/audio/transcriptions",
-            "provider": "groq",
-            "model": "whisper-large-v3-turbo",
-            "response_format": "verbose_json",
-            "temperature": 0.0,
-            "timeout": 600,
-            "prompt": "",
-        },
-    },
-    # ---- Cover Art Configuration ----
-    "cover": {
-        "enabled": True,
-        "replace_existing": False,
-        "supported_formats": [".jpg", ".jpeg", ".png", ".bmp", ".webp"],
-    },
-    # ---- Supported Audio Extensions ----
-    "audio_extensions": (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma"),
-}
-
-# Module-level aliases -- updated after load_config() is called
-MULTI_GPU_CONFIG = CONFIG_TEMPLATE["gpu"]
-VAD_MODEL_CONFIG = CONFIG_TEMPLATE["vad"]
-DEMUCS_CONFIG = CONFIG_TEMPLATE["demucs"]
-MODEL_CONFIGS = CONFIG_TEMPLATE["translation_models"]
-WHISPER_MODELS = CONFIG_TEMPLATE["whisper_models"]
-SUPPORTED_AUDIO_EXTENSIONS = CONFIG_TEMPLATE["audio_extensions"]
-PROCESSING_CONFIG = CONFIG_TEMPLATE["processing"]
-WHISPER_API_CONFIG = CONFIG_TEMPLATE["api"]["whisper"]
-LLM_API_CONFIG = CONFIG_TEMPLATE["api"]["llm"]
-
-
-# ============================================================================
-# Configuration Loading
-# ============================================================================
-
-def _env(key: str, default: Optional[str] = None) -> Optional[str]:
-    """Get value from environment variable, with fallback to default."""
-    return os.environ.get(key, default)
-
-
-def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
-    """
-    Load configuration from environment variables and optional YAML file.
-
-    Priority (highest to lowest):
-        1. Environment variables
-        2. YAML config file values
-        3. CONFIG_TEMPLATE defaults
-
-    Parameters
-    ----------
-    config_path : str or None
-        Path to a YAML configuration file. If None, looks for ``config.yaml``
-        in the script's directory.
-
-    Returns
-    -------
-    dict
-        Merged configuration dictionary.
-    """
-    import copy
-
-    config = copy.deepcopy(CONFIG_TEMPLATE)
-
-    # Step 1: Load YAML config file (if any)
-    yaml_config = {}
-    yaml_paths = []
-    if config_path:
-        yaml_paths.append(config_path)
-    else:
-        script_dir = Path(__file__).resolve().parent
-        yaml_paths.append(str(script_dir / "config.yaml"))
-        yaml_paths.append(str(Path.cwd() / "config.yaml"))
-
-    for yp in yaml_paths:
-        if yp and os.path.isfile(yp):
-            try:
-                with open(yp, "r", encoding="utf-8") as f:
-                    loaded = yaml.safe_load(f) or {}
-                yaml_config = loaded
-                logger.info(f"Loaded config from: {yp}")
-                break
-            except Exception as e:
-                logger.warning(f"Failed to load config from {yp}: {e}")
-
-    def _deep_merge(base: dict, override: dict) -> None:
-        """Recursively merge override dict into base dict in-place."""
-        for key, value in override.items():
-            if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                _deep_merge(base[key], value)
-            else:
-                base[key] = value
-
-    _deep_merge(config, yaml_config)
-
-    # Step 2: Override with environment variables
-    paths = config["paths"]
-    _maybe_set(paths, "base_dir", _env("MUSIC_BASE_DIR"))
-    _maybe_set(paths, "download_dir", _env("MUSIC_DOWNLOAD_DIR"))
-    _maybe_set(paths, "models_dir", _env("MUSIC_MODELS_DIR"))
-
-    processing = config["processing"]
-    _maybe_set(processing, "vad_model_path", _env("VAD_MODEL_PATH"))
-    _maybe_set(processing, "local_model_dir", _env("TRANSLATION_MODEL_DIR"))
-    _maybe_set(processing, "whisper_model_size", _env("WHISPER_MODEL_SIZE"))
-    _maybe_set(processing, "translation_mode", _env("TRANSLATION_MODE"))
-
-    llm = config["api"]["llm"]
-    _maybe_set(llm, "api_key", _env("LLM_API_KEY"))
-    _maybe_set(llm, "endpoint", _env("LLM_ENDPOINT"))
-    _maybe_set(llm, "model", _env("LLM_MODEL"))
-
-    whisper_api = config["api"]["whisper"]
-    _maybe_set(whisper_api, "api_key", _env("WHISPER_API_KEY"))
-    _maybe_set(whisper_api, "endpoint", _env("WHISPER_ENDPOINT"))
-    _maybe_set(whisper_api, "model", _env("WHISPER_MODEL"))
-
-    vad_cfg = config["vad"]
-    _maybe_set(vad_cfg, "local_path", _env("VAD_LOCAL_PATH"))
-
-    demucs_cfg = config["demucs"]
-    _maybe_set(demucs_cfg, "local_repo", _env("DEMUCS_LOCAL_REPO"))
-
-    # Update module-level aliases
-    global MULTI_GPU_CONFIG, VAD_MODEL_CONFIG, DEMUCS_CONFIG, MODEL_CONFIGS
-    global WHISPER_MODELS, SUPPORTED_AUDIO_EXTENSIONS
-    global PROCESSING_CONFIG, WHISPER_API_CONFIG, LLM_API_CONFIG
-    MULTI_GPU_CONFIG = config["gpu"]
-    VAD_MODEL_CONFIG = config["vad"]
-    DEMUCS_CONFIG = config["demucs"]
-    MODEL_CONFIGS = config["translation_models"]
-    WHISPER_MODELS = config["whisper_models"]
-    SUPPORTED_AUDIO_EXTENSIONS = config["audio_extensions"]
-    PROCESSING_CONFIG = config["processing"]
-    WHISPER_API_CONFIG = config["api"]["whisper"]
-    LLM_API_CONFIG = config["api"]["llm"]
-
-    # Set HF_ENDPOINT if configured
-    hf_endpoint = demucs_cfg.get("hf_endpoint") or vad_cfg.get("hf_mirror")
-    if hf_endpoint:
-        os.environ.setdefault("HF_ENDPOINT", hf_endpoint)
-
-    return config
-
-
-def _maybe_set(dct: dict, key: str, value: Optional[str]) -> None:
-    """Set dictionary key to value if value is not None or empty string."""
-    if value is not None and value != "":
-        dct[key] = value
-
-
-# ============================================================================
-# Device / GPU Utilities
+# 设备/GPU 工具
 # ============================================================================
 
 
-def get_device() -> str:
-    """Get the best available device for computation ("cuda" or "cpu")."""
+def get_device():
+    """获取当前最优设备 (CUDA GPU > CPU)。"""
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def cleanup_gpu() -> None:
-    """Clean up GPU memory cache and run garbage collection."""
+def cleanup_gpu():
+    """清理 GPU 显存缓存。"""
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
 
 
-# ============================================================================
-# Multi-GPU Manager
-# ============================================================================
-
-
 class MultiGPUManager:
-    """
-    Detects available GPUs and coordinates model loading strategies.
+    """多 GPU 管理器 —— 检测可用 GPU 并协调模型加载策略。"""
 
-    Supports three parallelization strategies:
-    - ``"data_parallel"``: Uses ``torch.nn.DataParallel`` to replicate
-      the model across all GPUs. Best for batch processing.
-    - ``"model_parallel"``: Splits encoder and decoder across different
-      GPUs. Best for large translation models.
-    - ``"auto"``: Automatically selects the best strategy based on GPU count.
-    """
+    def __init__(self, config=None):
+        cfg = config or MULTI_GPU_CONFIG
+        self.enabled = cfg.get("enabled", True)
+        self.strategy = cfg.get("strategy", "auto")
+        self.gpu_ids_cfg = cfg.get("gpu_ids", "all")
+        self.available_gpus = self._detect()
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None):
-        cfg: Dict[str, Any] = config or MULTI_GPU_CONFIG
-        self.enabled: bool = cfg.get("enabled", True)
-        self.strategy: str = cfg.get("strategy", "auto")
-        self.gpu_ids_cfg: Any = cfg.get("gpu_ids", "all")
-        self.available_gpus: List[int] = self._detect()
-
-    def _detect(self) -> List[int]:
-        """Detect available CUDA GPUs and return their IDs."""
+    def _detect(self):
         if not torch.cuda.is_available():
-            logger.warning("CUDA not available, will use CPU")
+            logger.warning("CUDA 不可用，将使用 CPU")
             return []
-
         count = torch.cuda.device_count()
-        logger.info(f"Detected {count} GPU(s)")
+        logger.info(f"检测到 {count} 个 GPU")
         for i in range(count):
             name = torch.cuda.get_device_name(i)
-            mem = torch.cuda.get_device_properties(i).total_memory / 1024 ** 3
+            mem = torch.cuda.get_device_properties(i).total_memory / 1024**3
             logger.info(f"  GPU {i}: {name} ({mem:.1f} GB)")
-
-        if self.gpu_ids_cfg == "all":
-            ids = list(range(count))
-        else:
-            ids = list(self.gpu_ids_cfg)
-
+        ids = list(range(count)) if self.gpu_ids_cfg == "all" else self.gpu_ids_cfg
         valid = [i for i in ids if i < count]
         if not valid:
-            logger.warning("No usable GPU found, will use CPU")
+            logger.warning("无可用 GPU，将使用 CPU")
             return []
-        logger.info(f"Using GPU(s): {valid}")
+        logger.info(f"将使用 GPU: {valid}")
         return valid
 
     @property
-    def device(self) -> str:
-        """Get the primary GPU device string."""
+    def device(self):
         return f"cuda:{self.available_gpus[0]}" if self.available_gpus else "cpu"
 
-    def setup_model(self, model: nn.Module, model_type: str = "translation") -> nn.Module:
-        """
-        Assign GPU strategy for a model.
-
-        Parameters
-        ----------
-        model : torch.nn.Module
-            The model to distribute.
-        model_type : str
-            Type of model: ``"translation"`` or ``"whisper"``.
-
-        Returns
-        -------
-        torch.nn.Module
-            The model with appropriate GPU strategy applied.
-        """
+    def setup_model(self, model, model_type="translation"):
+        """为模型分配 GPU 策略。"""
         if not self.available_gpus or not self.enabled:
             return model.to(self.device)
-
         if len(self.available_gpus) == 1:
             return model.to(self.device)
-
         if self.strategy == "data_parallel":
-            logger.info(f"Using DataParallel on GPUs: {self.available_gpus}")
+            logger.info(f"数据并行, GPU: {self.available_gpus}")
             return nn.DataParallel(model, device_ids=self.available_gpus)
-
         return self._model_parallel(model, model_type)
 
-    def _model_parallel(self, model: nn.Module, model_type: str) -> nn.Module:
-        """Apply model-parallel distribution (encoder/decoder split across GPUs)."""
+    def _model_parallel(self, model, model_type):
         gpu_count = len(self.available_gpus)
         if gpu_count < 2:
             return model.to(self.device)
-
         try:
             if model_type == "whisper":
                 device = f"cuda:{self.available_gpus[0]}"
@@ -591,32 +219,31 @@ class MultiGPUManager:
                 for attr in ("encoder", "decoder"):
                     if hasattr(model, attr) and getattr(model, attr) is not None:
                         setattr(model, attr, getattr(model, attr).to(device))
-                logger.info(f"Whisper model assigned to: {device}")
+                logger.info(f"Whisper 模型统一分配到: {device}")
             elif model_type == "translation":
                 if hasattr(model, "encoder"):
                     model.encoder = model.encoder.to(f"cuda:{self.available_gpus[0]}")
                 if hasattr(model, "decoder") and gpu_count >= 2:
                     model.decoder = model.decoder.to(f"cuda:{self.available_gpus[1]}")
-            return model
         except Exception as e:
-            logger.warning(f"Model-parallel setup failed: {e}, falling back to DataParallel")
+            logger.warning(f"模型并行设置失败: {e}, 回退到 DataParallel")
             return nn.DataParallel(model, device_ids=self.available_gpus)
+        return model
 
 
-# Global GPU manager instance (lazy-initialized)
-_gpu_manager: Optional[MultiGPUManager] = None
+# 全局 GPU 管理器实例（延迟初始化，避免模块加载时重复检测）
+_gpu_manager = None
 
 
-def _get_gpu_manager() -> MultiGPUManager:
-    """Get or initialize the global GPU manager."""
+def _get_gpu_manager():
+    """获取或初始化全局 GPU 管理器。"""
     global _gpu_manager
     if _gpu_manager is None:
         _gpu_manager = MultiGPUManager()
     return _gpu_manager
 
 
-def setup_multi_gpu(config: Optional[Dict[str, Any]] = None) -> MultiGPUManager:
-    """Initialize or re-configure the global GPU manager."""
+def setup_multi_gpu(config=None):
     global _gpu_manager
     if config:
         _gpu_manager = MultiGPUManager(config)
@@ -626,62 +253,57 @@ def setup_multi_gpu(config: Optional[Dict[str, Any]] = None) -> MultiGPUManager:
 
 
 # ============================================================================
-# M4A -> MP3 Conversion
+# M4A → MP3 转换
 # ============================================================================
 
 
-def convert_m4a_to_mp3(m4a_path: str) -> Tuple[bool, str, Optional[str]]:
-    """
-    Convert an .m4a file to .mp3 (320kbps) using ffmpeg.
-
-    The original .m4a file is deleted after successful conversion.
-
-    Returns
-    -------
-    tuple
-        ``(success: bool, output_path: str, error_message: str or None)``
-    """
+def convert_m4a_to_mp3(m4a_path):
+    """将 .m4a 转码为 .mp3 (320kbps)，成功后删除原始 m4a。"""
     if not os.path.exists(m4a_path):
-        return False, m4a_path, "File not found"
-
+        return False, m4a_path, "文件不存在"
     temp_dir = tempfile.mkdtemp(prefix="m4a_to_mp3_")
     mp3_filename = os.path.splitext(os.path.basename(m4a_path))[0] + ".mp3"
     temp_mp3_path = os.path.join(temp_dir, mp3_filename)
-
     try:
         cmd = [
-            "ffmpeg", "-i", m4a_path, "-y",
-            "-codec:a", "libmp3lame", "-b:a", "320k", temp_mp3_path,
+            "ffmpeg",
+            "-i",
+            m4a_path,
+            "-y",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+            temp_mp3_path,
         ]
-        logger.info(f"Converting: {' '.join(cmd)}")
+        logger.info(f"转码: {' '.join(cmd)}")
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if result.returncode != 0:
-            return False, m4a_path, f"ffmpeg failed: {result.stderr}"
+            return False, m4a_path, f"ffmpeg 失败: {result.stderr}"
         final_path = os.path.join(os.path.dirname(m4a_path), mp3_filename)
         shutil.move(temp_mp3_path, final_path)
         os.remove(m4a_path)
-        logger.info(f"M4A conversion successful: {final_path}")
+        logger.info(f"M4A 转换成功: {final_path}")
         return True, final_path, None
     except subprocess.TimeoutExpired:
-        return False, m4a_path, "Conversion timed out"
+        return False, m4a_path, "转码超时"
     except Exception as e:
-        return False, m4a_path, f"Conversion error: {e}"
+        return False, m4a_path, f"转码异常: {e}"
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def process_m4a_files(audio_files: List[str]) -> List[str]:
-    """Convert all .m4a files in a list to .mp3. Skips if MP3 already exists."""
-    processed: List[str] = []
-    converted: List[Tuple[str, str]] = []
-
+def process_m4a_files(audio_files):
+    """将列表中的 .m4a 全部转为 .mp3，已存在对应 mp3 则跳过。"""
+    processed = []
+    converted = []
     for f in audio_files:
         if not f.lower().endswith(".m4a"):
             processed.append(f)
             continue
         mp3_path = os.path.splitext(f)[0] + ".mp3"
         if os.path.exists(mp3_path):
-            logger.info(f"Corresponding MP3 already exists, skipping: {mp3_path}")
+            logger.info(f"对应 MP3 已存在，跳过: {mp3_path}")
             processed.append(mp3_path)
             continue
         ok, new_path, err = convert_m4a_to_mp3(f)
@@ -689,80 +311,61 @@ def process_m4a_files(audio_files: List[str]) -> List[str]:
             processed.append(new_path)
             converted.append((f, new_path))
         else:
-            logger.error(f"M4A conversion failed: {f}, {err}")
+            logger.error(f"M4A 转换失败: {f}, {err}")
             processed.append(f)
-
     if converted:
-        logger.info(f"M4A conversion complete: {len(converted)} file(s)")
+        logger.info(f"M4A 转换完成: {len(converted)} 个")
     return processed
 
 
 # ============================================================================
-# MP3 Header Repair
+# MP3 文件头修复
 # ============================================================================
 
 
-def repair_mp3_file(audio_path: str) -> Tuple[bool, str, Optional[str]]:
-    """
-    Re-encapsulate an MP3 file with ffmpeg to repair corrupted headers.
-
-    A backup is kept during the repair process and restored on failure.
-
-    Returns
-    -------
-    tuple
-        ``(success: bool, path: str, error: str or None)``
-    """
+def repair_mp3_file(audio_path):
+    """用 ffmpeg 重新封装 MP3，修复文件头损坏。"""
     if not os.path.exists(audio_path):
-        return False, audio_path, "File not found"
-
+        return False, audio_path, "文件不存在"
     temp_dir = tempfile.mkdtemp(prefix="mp3_repair_")
     backup_path = os.path.join(temp_dir, os.path.basename(audio_path))
     repaired_path = os.path.join(temp_dir, "repaired_" + os.path.basename(audio_path))
-
     try:
         shutil.copy2(audio_path, backup_path)
         result = subprocess.run(
             ["ffmpeg", "-i", audio_path, "-y", repaired_path],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
         if result.returncode != 0:
             shutil.move(backup_path, audio_path)
-            return False, audio_path, f"ffmpeg repair failed: {result.stderr}"
+            return False, audio_path, f"ffmpeg 修复失败: {result.stderr}"
         shutil.move(repaired_path, audio_path)
-        logger.info(f"MP3 repair successful: {audio_path}")
+        logger.info(f"MP3 修复成功: {audio_path}")
         return True, audio_path, None
     except subprocess.TimeoutExpired:
         if os.path.exists(backup_path):
             shutil.move(backup_path, audio_path)
-        return False, audio_path, "Repair timed out"
+        return False, audio_path, "修复超时"
     except Exception as e:
         if os.path.exists(backup_path):
             shutil.move(backup_path, audio_path)
-        return False, audio_path, f"Repair error: {e}"
+        return False, audio_path, f"修复异常: {e}"
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 # ============================================================================
-# Timestamp Parsing Utilities (reused throughout)
+# 时间戳解析工具 (多处复用)
 # ============================================================================
 
 _TIMESTAMP_PATTERN_DOT = re.compile(r"\[(\d+):(\d+)\.(\d+)\](.*)")  # [mm:ss.mmm]
 _TIMESTAMP_PATTERN_COLON = re.compile(r"\[(\d+):(\d+):(\d+)\](.*)")  # [mm:ss:mmm]
 
 
-def _parse_timestamp_line(line: str) -> Optional[Tuple[int, str]]:
-    """
-    Parse a single LRC-style timestamp line.
-
-    Supports both ``[mm:ss.mmm]`` and ``[mm:ss:mmm]`` formats.
-
-    Returns
-    -------
-    tuple or None
-        ``(timestamp_ms: int, text: str)`` or None if no timestamp found.
-    """
+def _parse_timestamp_line(line):
+    """解析一行 LRC 风格的时间戳，返回 (timestamp_ms, text) 或 None。"""
     for pat in (_TIMESTAMP_PATTERN_DOT, _TIMESTAMP_PATTERN_COLON):
         m = pat.match(line.strip())
         if m:
@@ -775,8 +378,33 @@ def _parse_timestamp_line(line: str) -> Optional[Tuple[int, str]]:
     return None
 
 
-def _format_timestamp(ms: int) -> str:
-    """Convert milliseconds to ``[mm:ss.mmm]`` string."""
+def _parse_synced_with_continuations(text):
+    """解析同步歌词，把紧跟时间戳行的无时间戳续行（罗马音/译文）合并进同一行。
+
+    标准 LRC 结构里，罗马音/译文通常以「无时间戳的续行」紧跟在原文行之后。
+    直接按行解析会把这些续行丢掉，导致三语变单语。这里按
+    ``原文\\n罗马音\\n译文`` 顺序归并到上一时间戳行，输出
+    [(ts_ms, "日文\\n罗马音\\n中文"), ...]。
+    """
+    result = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parsed = _parse_timestamp_line(line)
+        if parsed is not None:
+            ts, content = parsed
+            if not content:
+                result.append([ts, []])
+            else:
+                result.append([ts, [content]])
+        elif result:
+            result[-1][1].append(line)
+    return [(ts, "\n".join(parts).strip()) for ts, parts in result if parts]
+
+
+def _format_timestamp(ms):
+    """毫秒 → [mm:ss.mmm] 字符串。"""
     m = ms // 60000
     s = (ms % 60000) // 1000
     r = ms % 1000
@@ -784,75 +412,86 @@ def _format_timestamp(ms: int) -> str:
 
 
 # ============================================================================
-# Safe File Operations -- Catch MP3 header errors and auto-repair
+# 安全文件操作 —— 捕获 MP3 头错误并自动修复
 # ============================================================================
 
 
-def _is_mp3_header_error(exc: Exception) -> bool:
-    """Check if an exception indicates an MP3 header error."""
+def _is_mp3_header_error(exc):
     msg = str(exc)
     return "can't sync to MPEG frame" in msg or "HeaderNotFoundError" in msg
 
 
-def _safe_open_audio(audio_path: str) -> Any:
-    """
-    Try to open an audio file with mutagen.
-    Auto-repair MP3 header errors and retry.
-
-    Returns
-    -------
-    mutagen.File or None
-        The opened audio file object, or None if opening fails.
-    """
+def _safe_open_audio(audio_path):
+    """尝试打开音频文件 (mutagen)，MP3 头损坏时自动修复重试。"""
     repair_attempted = False
     while True:
         try:
-            return MutagenFile(audio_path)
+            return File(audio_path)
         except Exception as e:
             if (
                 not repair_attempted
                 and audio_path.lower().endswith(".mp3")
                 and _is_mp3_header_error(e)
             ):
-                logger.info("Detected MP3 header error, attempting auto-repair...")
+                logger.info("检测到 MP3 文件头错误，尝试自动修复...")
                 repair_attempted = True
                 ok, _, err = repair_mp3_file(audio_path)
                 if ok:
                     continue
-                logger.error(f"MP3 repair failed: {err}")
+                logger.error(f"MP3 修复失败: {err}")
             return None
 
 
 # ============================================================================
-# Existing Lyrics Detection & Processing
+# 已有歌词检测与处理
 # ============================================================================
 
 _METADATA_KEYWORDS = [
-    "作词", "作詞", "作曲", "编曲", "編曲",
-    "歌手", "演唱",
-    "作词 :", "作詞 :", "作曲 :", "编曲 :", "編曲 :", "歌手 :", "演唱 :",
-    "作词:", "作詞:", "作曲:", "编曲:", "編曲:", "歌手:", "演唱:",
-    "Title", "title", "TITLE",
-    "Artist", "artist", "ARTIST",
-    "Album", "album", "ALBUM",
-    "By", "by", "BY",
+    "作词",
+    "作詞",
+    "作曲",
+    "词曲",
+    "詞曲",
+    "编曲",
+    "編曲",
+    "歌手",
+    "演唱",
+    "词曲",
+    "詞曲",
+    "制作人",
+    "製作人",
+    "混音",
+    "作词 :",
+    "作詞 :",
+    "作曲 :",
+    "编曲 :",
+    "編曲 :",
+    "歌手 :",
+    "演唱 :",
+    "作词:",
+    "作詞:",
+    "作曲:",
+    "编曲:",
+    "編曲:",
+    "歌手:",
+    "演唱:",
+    "Title",
+    "title",
+    "TITLE",
+    "Artist",
+    "artist",
+    "ARTIST",
+    "Album",
+    "album",
+    "ALBUM",
+    "By",
+    "by",
+    "BY",
 ]
 
 
-def extract_lyrics_from_uslt(uslt_content: str) -> List[Tuple[int, str]]:
-    """
-    Extract timestamped lyrics from USLT text content.
-
-    Parameters
-    ----------
-    uslt_content : str
-        The raw USLT frame text.
-
-    Returns
-    -------
-    list of (int, str)
-        List of ``(timestamp_ms, text)`` tuples sorted by timestamp.
-    """
+def extract_lyrics_from_uslt(uslt_content):
+    """从 USLT 文本中提取带时间戳的歌词列表 [(timestamp_ms, text), ...]。"""
     if not uslt_content:
         return []
     lyrics = []
@@ -865,14 +504,12 @@ def extract_lyrics_from_uslt(uslt_content: str) -> List[Tuple[int, str]]:
         if text and not is_meta and len(text) > 1:
             lyrics.append((ts, text))
     lyrics.sort(key=lambda x: x[0])
-    logger.info(f"Extracted {len(lyrics)} lyric lines from USLT")
+    logger.info(f"从 USLT 提取到 {len(lyrics)} 行歌词")
     return lyrics
 
 
-def _build_segments_from_trilingual(
-    lyrics_data: List[Tuple[int, str]], source_name: str
-) -> Dict[str, Any]:
-    """Build segments from trilingual lyrics (JP/romaji/ZH)."""
+def _build_segments_from_trilingual(lyrics_data, source_name):
+    """三语歌词 (日/罗马音/中) → segments。"""
     segments = []
     for ts, text in lyrics_data:
         parts = text.split("\n", 2)
@@ -899,10 +536,8 @@ def _build_segments_from_trilingual(
     }
 
 
-def _build_segments_from_bilingual(
-    lyrics_data: List[Tuple[int, str]], source_name: str
-) -> Dict[str, Any]:
-    """Build segments from bilingual lyrics."""
+def _build_segments_from_bilingual(lyrics_data, source_name):
+    """双语歌词 → segments。"""
     segments = []
     for ts, text in lyrics_data:
         parts = text.split("\n")
@@ -910,6 +545,7 @@ def _build_segments_from_bilingual(
         romaji = ""
         trans = ""
         if len(parts) >= 3:
+            # 三语结构：日文/罗马音/中文
             romaji = parts[1].strip()
             trans = parts[2].strip()
         elif len(parts) == 2:
@@ -934,40 +570,18 @@ def _build_segments_from_bilingual(
 
 
 def check_and_process_existing_lyrics(
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    detected_lang: Optional[str] = None,
-    whisper_model_size: str = "medium",
-) -> Optional[Dict[str, Any]]:
+    audio_path,
+    local_model_dir=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    detected_lang=None,
+    whisper_model_size="large-v3",
+):
     """
-    Check embedded lyrics (SYLT / USLT / FLAC Vorbis) in an audio file.
-
-    Determines the next action:
-    - Already bilingual/trilingual → return directly
-    - Monolingual → trigger translation
-    - No lyrics → return None (caller should do Whisper transcription)
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to the audio file.
-    local_model_dir : str or None
-        Local directory for translation model.
-    translation_mode : str
-        ``"line_by_line"``, ``"llm"``, or ``"context"``.
-    llm_api_config : dict or None
-        Configuration for LLM API translation.
-    detected_lang : str or None
-        Pre-detected language code.
-    whisper_model_size : str
-        Whisper model size for fallback detection.
-
-    Returns
-    -------
-    dict or None
-        Segments result dict, or None if no lyrics found.
+    检查音频文件内嵌歌词 (SYLT / USLT / FLAC Vorbis) 并据此决定:
+      - 已有双语 → 直接返回
+      - 单语 → 触发翻译
+      - 无歌词 → 返回 None
     """
     audio = _safe_open_audio(audio_path)
     if audio is None:
@@ -977,10 +591,10 @@ def check_and_process_existing_lyrics(
 
     # ---- MP3 (ID3) ----
     if tags and isinstance(tags, ID3):
-        # Synchronized lyrics SYLT
+        # 同步歌词 SYLT
         sylt_frames = tags.getall("SYLT")
         if sylt_frames:
-            logger.info("Found SYLT synchronized lyrics")
+            logger.info("检测到 SYLT 同步歌词")
             sylt_data = sylt_frames[0].text
             lyrics_data = [(ts, txt) for txt, ts in sylt_data]
             has_nl = any("\n" in txt for _, txt in lyrics_data[:5])
@@ -988,32 +602,45 @@ def check_and_process_existing_lyrics(
                 sample = [txt for _, txt in lyrics_data[:5] if "\n" in txt]
                 is_tri = sample and sample[0].count("\n") >= 2
                 if is_tri:
-                    logger.info("Found trilingual SYLT (JP/romaji/ZH)")
-                    return _build_segments_from_trilingual(lyrics_data, "sylt_trilingual")
+                    logger.info("检测到三语 SYLT (日语/罗马音/中文)")
+                    return _build_segments_from_trilingual(
+                        lyrics_data, "sylt_trilingual"
+                    )
                 else:
-                    logger.info("Found bilingual SYLT")
-                    if PROCESSING_CONFIG.get("enable_trilingual", True) and is_japanese_lyrics(
-                        lyrics_data, detected_lang=detected_lang,
+                    logger.info("检测到双语 SYLT")
+                    if PROCESSING_CONFIG.get(
+                        "enable_trilingual", True
+                    ) and is_japanese_lyrics(
+                        lyrics_data,
+                        detected_lang=detected_lang,
                         filename=os.path.basename(audio_path),
                     ):
-                        logger.info("Bilingual SYLT is Japanese, adding romaji")
+                        logger.info("双语 SYLT 为日语，补充罗马音")
                         lyrics_data = add_romaji_to_lyrics_data(
-                            lyrics_data, detected_lang=detected_lang,
+                            lyrics_data,
+                            detected_lang=detected_lang,
                             filename=os.path.basename(audio_path),
                         )
-                        return _build_segments_from_trilingual(lyrics_data, "sylt_trilingual_added")
+                        return _build_segments_from_trilingual(
+                            lyrics_data, "sylt_trilingual_added"
+                        )
                     return _build_segments_from_bilingual(lyrics_data, "sylt_bilingual")
             else:
-                logger.info("Monolingual SYLT, needs translation")
+                logger.info("单语 SYLT，需要翻译")
                 return process_lyrics_with_translation(
-                    lyrics_data, audio_path, local_model_dir,
-                    translation_mode, llm_api_config, detected_lang, whisper_model_size,
+                    lyrics_data,
+                    audio_path,
+                    local_model_dir,
+                    translation_mode,
+                    llm_api_config,
+                    detected_lang,
+                    whisper_model_size,
                 )
 
-        # Unsynchronized lyrics USLT
+        # 非同步歌词 USLT
         uslt_frames = tags.getall("USLT")
         if uslt_frames:
-            logger.info("Found USLT lyric frames")
+            logger.info("检测到 USLT 歌词帧")
             content = uslt_frames[0].text if hasattr(uslt_frames[0], "text") else None
             if content:
                 lyrics_data = extract_lyrics_from_uslt(content)
@@ -1023,23 +650,38 @@ def check_and_process_existing_lyrics(
                         sample = [txt for _, txt in lyrics_data[:5] if "\n" in txt]
                         is_tri = sample and sample[0].count("\n") >= 2
                         if is_tri:
-                            return _build_segments_from_trilingual(lyrics_data, "uslt_trilingual")
+                            return _build_segments_from_trilingual(
+                                lyrics_data, "uslt_trilingual"
+                            )
                         else:
-                            if PROCESSING_CONFIG.get("enable_trilingual", True) and is_japanese_lyrics(
-                                lyrics_data, detected_lang=detected_lang,
+                            if PROCESSING_CONFIG.get(
+                                "enable_trilingual", True
+                            ) and is_japanese_lyrics(
+                                lyrics_data,
+                                detected_lang=detected_lang,
                                 filename=os.path.basename(audio_path),
                             ):
-                                logger.info("Bilingual USLT is Japanese, adding romaji")
+                                logger.info("双语 USLT 为日语，补充罗马音")
                                 lyrics_data = add_romaji_to_lyrics_data(
-                                    lyrics_data, detected_lang=detected_lang,
+                                    lyrics_data,
+                                    detected_lang=detected_lang,
                                     filename=os.path.basename(audio_path),
                                 )
-                                return _build_segments_from_trilingual(lyrics_data, "uslt_trilingual_added")
-                            return _build_segments_from_bilingual(lyrics_data, "uslt_bilingual")
+                                return _build_segments_from_trilingual(
+                                    lyrics_data, "uslt_trilingual_added"
+                                )
+                            return _build_segments_from_bilingual(
+                                lyrics_data, "uslt_bilingual"
+                            )
                     else:
                         return process_lyrics_with_translation(
-                            lyrics_data, audio_path, local_model_dir,
-                            translation_mode, llm_api_config, detected_lang, whisper_model_size,
+                            lyrics_data,
+                            audio_path,
+                            local_model_dir,
+                            translation_mode,
+                            llm_api_config,
+                            detected_lang,
+                            whisper_model_size,
                         )
 
     # ---- FLAC (Vorbis) ----
@@ -1049,22 +691,30 @@ def check_and_process_existing_lyrics(
             if field in tags:
                 lyrics_data = []
                 for raw in tags[field]:
-                    for line in str(raw).splitlines():
-                        parsed = _parse_timestamp_line(line)
-                        if parsed:
-                            lyrics_data.append(parsed)
+                    lyrics_data.extend(
+                        _parse_synced_with_continuations(str(raw))
+                    )
                 if lyrics_data:
                     lyrics_data.sort(key=lambda x: x[0])
-                    logger.info("Found FLAC synchronized lyrics")
+                    logger.info("检测到 FLAC 同步歌词")
                     return process_lyrics_with_translation(
-                        lyrics_data, audio_path, local_model_dir,
-                        translation_mode, llm_api_config, detected_lang, whisper_model_size,
+                        lyrics_data,
+                        audio_path,
+                        local_model_dir,
+                        translation_mode,
+                        llm_api_config,
+                        detected_lang,
+                        whisper_model_size,
                     )
 
-    # ---- External lyric files ----
+    # ---- 外部歌词文件 ----
     external = _check_external_lyric_files(
-        audio_path, local_model_dir, translation_mode,
-        llm_api_config, detected_lang, whisper_model_size,
+        audio_path,
+        local_model_dir,
+        translation_mode,
+        llm_api_config,
+        detected_lang,
+        whisper_model_size,
     )
     if external:
         return external
@@ -1073,19 +723,19 @@ def check_and_process_existing_lyrics(
 
 
 # ============================================================================
-# External Lyric File Handling
+# 外部歌词文件处理
 # ============================================================================
 
 
 def _check_external_lyric_files(
-    audio_path: str,
-    local_model_dir: Optional[str],
-    translation_mode: str,
-    llm_api_config: Optional[Dict[str, Any]],
-    detected_lang: Optional[str],
-    whisper_model_size: str,
-) -> Optional[Dict[str, Any]]:
-    """Search for external lyric files matching the audio filename."""
+    audio_path,
+    local_model_dir,
+    translation_mode,
+    llm_api_config,
+    detected_lang,
+    whisper_model_size,
+):
+    """搜索与音频同名的外部歌词文件 (.lrc/.srt/.txt 等)。"""
     audio_dir = os.path.dirname(audio_path)
     audio_name = os.path.splitext(os.path.basename(audio_path))[0]
     extensions = [".lrc", ".txt", ".srt", ".ass", ".ssa", ".uslt", ".sylt"]
@@ -1101,30 +751,35 @@ def _check_external_lyric_files(
                     lyric_files.append(full)
     if not lyric_files:
         return None
-    logger.info(f"Found {len(lyric_files)} external lyric file(s)")
+    logger.info(f"找到 {len(lyric_files)} 个外部歌词文件")
     for lf in lyric_files:
         try:
             result = _process_external_lyric(
-                lf, audio_path, local_model_dir, translation_mode,
-                llm_api_config, detected_lang, whisper_model_size,
+                lf,
+                audio_path,
+                local_model_dir,
+                translation_mode,
+                llm_api_config,
+                detected_lang,
+                whisper_model_size,
             )
             if result:
                 return result
         except Exception as e:
-            logger.warning(f"Failed to process external lyric {lf}: {e}")
+            logger.warning(f"处理外部歌词失败 {lf}: {e}")
     return None
 
 
 def _process_external_lyric(
-    lyric_path: str,
-    audio_path: str,
-    local_model_dir: Optional[str],
-    translation_mode: str,
-    llm_api_config: Optional[Dict[str, Any]],
-    detected_lang: Optional[str],
-    whisper_model_size: str,
-) -> Optional[Dict[str, Any]]:
-    """Process a single external lyric file."""
+    lyric_path,
+    audio_path,
+    local_model_dir,
+    translation_mode,
+    llm_api_config,
+    detected_lang,
+    whisper_model_size,
+):
+    """处理单个外部歌词文件。"""
     ext = os.path.splitext(lyric_path)[1].lower()
     if ext == ".lrc":
         lyrics_data = parse_lrc_file(lyric_path)
@@ -1137,10 +792,12 @@ def _process_external_lyric(
 
     if not lyrics_data:
         return None
-    logger.info(f"Parsed external lyrics: {len(lyrics_data)} lines")
+    logger.info(f"解析外部歌词: {len(lyrics_data)} 行")
 
     if detected_lang is None:
-        detected_lang = detect_language_from_lyrics(lyrics_data, audio_path, whisper_model_size)
+        detected_lang = detect_language_from_lyrics(
+            lyrics_data, audio_path, whisper_model_size
+        )
 
     if detected_lang == "zh":
         segments = [
@@ -1161,40 +818,37 @@ def _process_external_lyric(
 
     if translation_mode == "llm" and llm_api_config:
         return translate_with_llm_api(
-            lyrics_data, llm_api_config, audio_path,
-            local_model_dir, detected_lang, whisper_model_size,
+            lyrics_data,
+            llm_api_config,
+            audio_path,
+            local_model_dir,
+            detected_lang,
+            whisper_model_size,
         )
     return process_lyrics_with_translation(
-        lyrics_data, audio_path, local_model_dir,
-        translation_mode, llm_api_config, detected_lang, whisper_model_size,
+        lyrics_data,
+        audio_path,
+        local_model_dir,
+        translation_mode,
+        llm_api_config,
+        detected_lang,
+        whisper_model_size,
     )
 
 
 # ============================================================================
-# Lyric File Parsers
+# 歌词文件解析器
 # ============================================================================
 
 
-def parse_lrc_content(content: str) -> List[Tuple[int, str]]:
-    """
-    Parse LRC format string into ``[(timestamp_ms, text), ...]``.
-
-    Parameters
-    ----------
-    content : str
-        Raw LRC file content.
-
-    Returns
-    -------
-    list of (int, str)
-        Sorted list of timestamp-text pairs.
-    """
+def parse_lrc_content(content):
+    """解析 LRC 格式字符串 → [(timestamp_ms, text), ...]。"""
     lyrics = []
     for line in content.split("\n"):
         line = line.strip()
         if not line:
             continue
-        # Skip metadata lines like [ar:...]
+        # 跳过元数据行如 [ar:...]
         if line.startswith("[") and ":" in line:
             bracket_part = line.split("]")[0] if "]" in line else line
             if not any(c.isdigit() for c in bracket_part):
@@ -1208,8 +862,8 @@ def parse_lrc_content(content: str) -> List[Tuple[int, str]]:
     return lyrics
 
 
-def parse_lrc_file(lrc_path: str) -> List[Tuple[int, str]]:
-    """Parse a .lrc file, trying UTF-8 then GBK encoding."""
+def parse_lrc_file(lrc_path):
+    """解析 .lrc 文件。"""
     try:
         with open(lrc_path, "r", encoding="utf-8") as f:
             return parse_lrc_content(f.read())
@@ -1218,14 +872,14 @@ def parse_lrc_file(lrc_path: str) -> List[Tuple[int, str]]:
             with open(lrc_path, "r", encoding="gbk") as f:
                 return parse_lrc_content(f.read())
         except Exception as e:
-            logger.warning(f"LRC encoding parse failed: {e}")
+            logger.warning(f"LRC 编码解析失败: {e}")
     except Exception as e:
-        logger.warning(f"LRC parse failed: {e}")
+        logger.warning(f"解析 LRC 失败: {e}")
     return []
 
 
-def parse_srt_file(srt_path: str) -> List[Tuple[int, str]]:
-    """Parse a .srt subtitle file."""
+def parse_srt_file(srt_path):
+    """解析 .srt 字幕文件。"""
     lyrics = []
     try:
         with open(srt_path, "r", encoding="utf-8") as f:
@@ -1252,33 +906,19 @@ def parse_srt_file(srt_path: str) -> List[Tuple[int, str]]:
                 ts = (h * 3600 + m * 60 + s) * 1000 + ms
                 lyrics.append((ts, text))
     except Exception as e:
-        logger.warning(f"SRT parse failed: {e}")
+        logger.warning(f"解析 SRT 失败: {e}")
     lyrics.sort(key=lambda x: x[0])
     return lyrics
 
 
-def parse_txt_file(txt_path: str, audio_path: str) -> List[Tuple[int, str]]:
-    """
-    Parse a .txt lyric file (no timestamps).
-    Timestamps are evenly distributed across audio duration.
-
-    Parameters
-    ----------
-    txt_path : str
-        Path to the .txt file.
-    audio_path : str
-        Path to the audio file (for duration estimation).
-
-    Returns
-    -------
-    list of (int, str)
-    """
+def parse_txt_file(txt_path, audio_path):
+    """解析 .txt 歌词 (无时间戳，按音频时长均分)。"""
     lyrics = []
     try:
         with open(txt_path, "r", encoding="utf-8") as f:
             lines = [l.strip() for l in f if l.strip()]
         try:
-            audio = MutagenFile(audio_path)
+            audio = File(audio_path)
             duration = (
                 audio.info.length if audio and hasattr(audio.info, "length") else 180
             )
@@ -1289,26 +929,17 @@ def parse_txt_file(txt_path: str, audio_path: str) -> List[Tuple[int, str]]:
             for i, line in enumerate(lines):
                 lyrics.append((int(i * interval), line))
     except Exception as e:
-        logger.warning(f"TXT parse failed: {e}")
+        logger.warning(f"解析 TXT 失败: {e}")
     return lyrics
 
 
 # ============================================================================
-# Language Detection
+# 语言检测
 # ============================================================================
 
 
-def detect_language_from_lyrics(
-    lyrics_data: List[Tuple[int, str]],
-    audio_path: str,
-    whisper_model_size: str = "medium",
-) -> str:
-    """
-    Detect language from lyric text content (regex heuristics).
-    Falls back to Whisper-based detection if heuristics are inconclusive.
-
-    Returns language code: "ja", "zh", "ko", "en", or "nn" (no language).
-    """
+def detect_language_from_lyrics(lyrics_data, audio_path, whisper_model_size="large-v3"):
+    """基于歌词文本内容判断语言 (ja/zh/ko/en)，无法判断时回退到 Whisper。"""
     all_text = " ".join(txt for _, txt in lyrics_data)
     if not all_text.strip():
         return detect_language(audio_path, whisper_model_size)
@@ -1322,50 +953,30 @@ def detect_language_from_lyrics(
 
 
 def detect_language(
-    audio_path: str,
-    whisper_model_size: str = "medium",
-    device: Optional[str] = None,
-    vad_model_path: Optional[str] = None,
-    vocal_audio_path: Optional[str] = None,
-    manual_language: Optional[str] = None,
-) -> str:
-    """
-    Use Whisper to detect audio language.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    whisper_model_size : str
-        Whisper model size.
-    device : str or None
-        Compute device.
-    vad_model_path : str or None
-        Path to VAD model for vocal extraction.
-    vocal_audio_path : str or None
-        Pre-extracted vocal path (from Demucs) for more accurate detection.
-    manual_language : str or None
-        If set, skip detection and return this language code.
-
-    Returns
-    -------
-    str
-        Language code (e.g., "ja", "zh", "ko", "en") or "nn" for instrumental.
-    """
+    audio_path,
+    whisper_model_size="large-v3",
+    device=None,
+    vad_model_path=None,
+    vocal_audio_path=None,
+    manual_language=None,
+):
+    """用 Whisper 检测音频语言代码。返回 'nn' 表示纯音乐。
+    vocal_audio_path: 预先用 Demucs 分离的人声文件（更精准）
+    manual_language: 手动指定语言，跳过自动检测"""
     if manual_language:
-        logger.info(f"Using manually specified language: {manual_language}")
+        logger.info(f"使用手动指定的语言: {manual_language}")
         return manual_language
 
     if device is None:
         device = get_device()
-    logger.info(f"Detecting language, model: {whisper_model_size}")
+    logger.info(f"检测语言, 模型: {whisper_model_size}")
 
-    # Prefer Demucs-extracted vocals, then VAD extraction
+    # 优先使用预提取的人声 (Demucs)，其次用 VAD 提取
     audio_for_detect = audio_path
     temp_dir = None
     if vocal_audio_path and os.path.exists(vocal_audio_path):
         audio_for_detect = vocal_audio_path
-        logger.info("Using Demucs-separated vocals for language detection")
+        logger.info("使用 Demucs 分离的人声进行语言检测")
     elif vad_model_path is not None:
         temp_dir = tempfile.mkdtemp()
         vocal_path = os.path.join(temp_dir, "vocal_for_detection.wav")
@@ -1373,22 +984,24 @@ def detect_language(
             extract_vocal_with_vad(audio_path, vocal_path, vad_model_path)
             if os.path.exists(vocal_path):
                 audio_for_detect = vocal_path
-                logger.info("Using VAD-extracted vocals for language detection")
+                logger.info("已用人声进行语言检测")
         except Exception as e:
-            logger.warning(f"VAD extraction failed: {e}")
+            logger.warning(f"VAD 提取失败: {e}")
 
     try:
         model = whisper.load_model(whisper_model_size, device=device)
         audio = whisper.load_audio(audio_for_detect)
         audio = whisper.pad_or_trim(audio)
-        mel = whisper.log_mel_spectrogram(audio, n_mels=model.dims.n_mels).to(model.device)
+        mel = whisper.log_mel_spectrogram(audio, n_mels=model.dims.n_mels).to(
+            model.device
+        )
         _, probs = model.detect_language(mel)
         lang = max(probs, key=probs.get)
-        logger.info(f"Detected language: {lang} (confidence: {probs[lang]:.2f})")
+        logger.info(f"检测到语言: {lang} (置信度: {probs[lang]:.2f})")
         del model
         cleanup_gpu()
         if lang == "nn" or probs[lang] < 0.5:
-            logger.info("Likely instrumental (no vocals)")
+            logger.info("可能是纯音乐")
             return "nn"
         return lang
     finally:
@@ -1396,16 +1009,11 @@ def detect_language(
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def detect_language_multi_gpu(
-    audio_path: str,
-    whisper_model_size: str,
-    device: Optional[str],
-    vad_model_path: Optional[str],
-) -> str:
-    """Multi-GPU optimized language detection using the global GPU manager."""
+def detect_language_multi_gpu(audio_path, whisper_model_size, device, vad_model_path):
+    """多 GPU 优化的语言检测 (Whisper 加载用 GPU 管理器)。"""
     if device is None:
         device = _get_gpu_manager().device
-    logger.info(f"Detecting language, device: {device}")
+    logger.info(f"检测语言, 设备: {device}")
     model = load_whisper_model(whisper_model_size, device)
     audio = whisper.load_audio(audio_path)
     audio = whisper.pad_or_trim(audio)
@@ -1414,37 +1022,33 @@ def detect_language_multi_gpu(
     lang = max(probs, key=probs.get)
     del model
     cleanup_gpu()
-    logger.info(f"Detected language: {lang} (confidence: {probs[lang]:.2f})")
+    logger.info(f"检测到语言: {lang} (置信度: {probs[lang]:.2f})")
     return lang
 
 
 # ============================================================================
-# Model Loading
+# 模型加载
 # ============================================================================
 
 
-def load_whisper_model(model_size: str, device: Optional[str] = None) -> Any:
-    """Load a Whisper model with multi-GPU support."""
+def load_whisper_model(model_size, device=None):
+    """加载 Whisper 模型 (支持多 GPU 优化)。"""
     if device is None:
         device = _get_gpu_manager().device
-    logger.info(f"Loading Whisper {model_size} → {device}")
+    logger.info(f"加载 Whisper {model_size} → {device}")
     model = whisper.load_model(model_size, device=device)
     if _get_gpu_manager().available_gpus and MULTI_GPU_CONFIG["enabled"]:
         model = _get_gpu_manager().setup_model(model, "whisper")
     return model
 
 
-def load_translation_model(
-    model_name: str,
-    local_model_dir: Optional[str] = None,
-    device: Optional[str] = None,
-) -> Tuple[Any, Any]:
-    """Load a translation model (AutoModelForSeq2SeqLM + tokenizer)."""
+def load_translation_model(model_name, local_model_dir=None, device=None):
+    """加载翻译模型 (AutoModelForSeq2SeqLM + tokenizer)。"""
     if device is None:
         device = _get_gpu_manager().device
-    logger.info(f"Loading translation model → {device}")
+    logger.info(f"加载翻译模型 → {device}")
     if local_model_dir and os.path.isdir(local_model_dir):
-        logger.info(f"Using local model: {local_model_dir}")
+        logger.info(f"使用本地模型: {local_model_dir}")
         tokenizer = AutoTokenizer.from_pretrained(local_model_dir)
         model = AutoModelForSeq2SeqLM.from_pretrained(local_model_dir)
     else:
@@ -1459,8 +1063,8 @@ def load_translation_model(
     return tokenizer, model
 
 
-def get_model_config(local_model_dir: Optional[str] = None) -> Dict[str, Any]:
-    """Infer translation model config (NLLB / M2M100) from path or name."""
+def get_model_config(local_model_dir=None):
+    """根据模型路径推断配置 (NLLB / M2M100)。"""
     if local_model_dir and os.path.isdir(local_model_dir):
         path_lower = local_model_dir.lower()
         if "nllb" in path_lower or "3.3b" in path_lower:
@@ -1477,6 +1081,7 @@ def get_model_config(local_model_dir: Optional[str] = None) -> Dict[str, Any]:
             except Exception:
                 pass
         return MODEL_CONFIGS["M2M100_418M"]
+    # 在线模式
     name = local_model_dir or ""
     if "nllb" in name.lower():
         return MODEL_CONFIGS["NLLB-200-3.3B"]
@@ -1484,16 +1089,14 @@ def get_model_config(local_model_dir: Optional[str] = None) -> Dict[str, Any]:
 
 
 # ============================================================================
-# Translation Model Loader (shared helper)
+# 翻译模型加载器 (消除重复代码)
 # ============================================================================
 
 
-def _load_translation_model_for_processing(
-    local_model_dir: Optional[str], device: str
-) -> Tuple[Any, Any, Dict[str, Any]]:
-    """Unified translation model loading entry (reused across translation functions)."""
+def _load_translation_model_for_processing(local_model_dir, device):
+    """统一的翻译模型加载入口 (被多处翻译函数复用)。"""
     model_config = get_model_config(local_model_dir)
-    logger.info(f"Using model: {model_config.get('model_name', local_model_dir)}")
+    logger.info(f"使用模型: {model_config.get('model_name', local_model_dir)}")
     if local_model_dir and os.path.isdir(local_model_dir):
         tokenizer = AutoTokenizer.from_pretrained(local_model_dir)
         model = AutoModelForSeq2SeqLM.from_pretrained(
@@ -1513,30 +1116,22 @@ def _load_translation_model_for_processing(
     return tokenizer, model, model_config
 
 
-def _configure_tokenizer_lang(
-    tokenizer: Any, model_config: Dict[str, Any], detected_lang: str
-) -> Tuple[str, str]:
-    """Configure the tokenizer's source language. Returns (src_lang, tgt_lang)."""
+def _configure_tokenizer_lang(tokenizer, model_config, detected_lang):
+    """配置 tokenizer 的源语言。"""
     src_lang = model_config["lang_mapping"].get(detected_lang, detected_lang)
     tokenizer.src_lang = src_lang
     return src_lang, model_config["tgt_lang"]
 
 
-def _get_forced_bos_id(tokenizer: Any, tgt_lang: str, is_nllb: bool) -> int:
-    """Get forced_bos_token_id for translation generation."""
+def _get_forced_bos_id(tokenizer, tgt_lang, is_nllb):
+    """获取翻译时的 forced_bos_token_id。"""
     if is_nllb:
         return tokenizer.convert_tokens_to_ids(tgt_lang)
     return tokenizer.lang_code_to_id[tgt_lang]
 
 
-def _generate_translation(
-    model: nn.Module,
-    encoded: Dict[str, torch.Tensor],
-    forced_bos_id: int,
-    max_length: int = 512,
-    **kwargs,
-) -> torch.Tensor:
-    """Run model inference for translation. Extra kwargs passed to generate()."""
+def _generate_translation(model, encoded, forced_bos_id, max_length=512, **kwargs):
+    """执行模型推理生成翻译。额外 kwargs 会透传给 generate()。"""
     gen_kwargs = dict(
         forced_bos_token_id=forced_bos_id,
         max_length=max_length,
@@ -1549,65 +1144,40 @@ def _generate_translation(
     return model.generate(**encoded, **gen_kwargs)
 
 
-def _convert_traditional_to_simplified(segments: List[Dict[str, Any]]) -> None:
-    """Convert Traditional Chinese to Simplified Chinese in translated_text (requires zhconv)."""
+def _convert_traditional_to_simplified(segments):
+    """繁体中文 → 简体中文 (依赖 zhconv)。"""
     try:
         from zhconv import convert
 
         for seg in segments:
             seg["translated_text"] = convert(seg["translated_text"], "zh-cn")
-        logger.info("Converted Traditional Chinese to Simplified Chinese")
+        logger.info("繁体中文已转换为简体中文")
     except ImportError:
-        logger.warning("zhconv not installed, skipping traditional→simplified conversion")
+        logger.warning("未安装 zhconv，跳过繁简转换")
     except Exception as e:
-        logger.warning(f"Traditional→simplified conversion error: {e}")
+        logger.warning(f"繁简转换出错: {e}")
 
 
 # ============================================================================
-# Local Model Line-by-Line Translation
+# 本地模型逐行翻译
 # ============================================================================
 
 
 def process_lyrics_with_translation(
-    lyrics_data: List[Tuple[int, str]],
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    detected_lang: Optional[str] = None,
-    whisper_model_size: str = "medium",
-) -> Dict[str, Any]:
+    lyrics_data,
+    audio_path,
+    local_model_dir=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    detected_lang=None,
+    whisper_model_size="large-v3",
+):
     """
-    Translate lyrics line by line.
-
-    If the detected language is Chinese, returns segments as-is.
-    Otherwise loads a local translation model and translates each line.
-
-    Parameters
-    ----------
-    lyrics_data : list of (int, str)
-        List of (timestamp_ms, text) tuples.
-    audio_path : str
-        Path to audio file (for language detection).
-    local_model_dir : str or None
-        Local directory for translation model.
-    translation_mode : str
-        ``"line_by_line"``, ``"llm"``, or ``"context"``.
-    llm_api_config : dict or None
-        LLM API config.
-    detected_lang : str or None
-        Language code.
-    whisper_model_size : str
-        Whisper model size for fallback detection.
-
-    Returns
-    -------
-    dict
-        Result with "segments", "language", "is_bilingual", "source".
+    对歌词逐行翻译 —— 若为中文则原样返回，否则加载本地翻译模型逐行翻译。
     """
     if detected_lang is None:
-        detected_lang = detect_language(audio_path, "medium")
-    logger.info(f"Lyric language: {detected_lang}")
+        detected_lang = detect_language(audio_path, whisper_model_size)
+    logger.info(f"歌词语言: {detected_lang}")
 
     if detected_lang == "zh":
         segments = [
@@ -1628,20 +1198,26 @@ def process_lyrics_with_translation(
 
     if translation_mode == "llm" and llm_api_config:
         return translate_with_llm_api(
-            lyrics_data, llm_api_config, audio_path,
-            local_model_dir, detected_lang, whisper_model_size,
+            lyrics_data,
+            llm_api_config,
+            audio_path,
+            local_model_dir,
+            detected_lang,
+            whisper_model_size,
         )
 
-    logger.info("Translating with local model line-by-line...")
+    logger.info("正在使用本地模型逐行翻译...")
     device = get_device()
     tokenizer, model, model_config = _load_translation_model_for_processing(
         local_model_dir, device
     )
-    src_lang, tgt_lang = _configure_tokenizer_lang(tokenizer, model_config, detected_lang)
+    src_lang, tgt_lang = _configure_tokenizer_lang(
+        tokenizer, model_config, detected_lang
+    )
     forced_bos_id = _get_forced_bos_id(tokenizer, tgt_lang, model_config["is_nllb"])
 
     segments = []
-    for ts, orig_text in tqdm(lyrics_data, desc="Lyric translation"):
+    for ts, orig_text in tqdm(lyrics_data, desc="歌词翻译"):
         try:
             encoded = tokenizer(orig_text, return_tensors="pt", padding=True).to(device)
             generated = _generate_translation(model, encoded, forced_bos_id)
@@ -1655,7 +1231,7 @@ def process_lyrics_with_translation(
                 }
             )
         except Exception as e:
-            logger.warning(f"Translation failed [{orig_text}]: {e}")
+            logger.warning(f"翻译失败 [{orig_text}]: {e}")
             segments.append(
                 {
                     "start": ts / 1000.0,
@@ -1677,22 +1253,19 @@ def process_lyrics_with_translation(
 
 
 # ============================================================================
-# Romaji Trilingual Enhancement
+# 罗马音三语增强
 # ============================================================================
 
 
-def _apply_romaji_to_segments(
-    result: Dict[str, Any],
-    detected_lang: Optional[str],
-    filename: Optional[str] = None,
-    artist: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Inject romaji into Japanese translation results, producing trilingual segments.
+def _apply_romaji_to_segments(result, detected_lang, filename=None, artist=None):
+    """为日语翻译结果注入罗马音，产出三语 segments。
 
-    Segment structure becomes:
-      original_text = Japanese
-      romaji_text   = romaji (new)
-      translated_text = Chinese
+    segments 结构变为:
+      original_text = 日文原文
+      romaji_text   = 罗马音（新增）
+      translated_text = 中文译文
+
+    对单语（无罗马音）的日语 segment 逐行生成罗马音。
     """
     segments = result.get("segments", []) if result else []
     if not segments:
@@ -1705,11 +1278,12 @@ def _apply_romaji_to_segments(
             continue
         if not orig:
             continue
+        # 仅对含日文假名的原文生成罗马音
         if _KANA_RE.search(orig):
             try:
                 seg["romaji_text"] = get_romaji(orig)
             except Exception as e:
-                logger.warning(f"Romaji generation failed [{orig}]: {e}")
+                logger.warning(f"罗马音生成失败 [{orig}]: {e}")
                 seg["romaji_text"] = ""
 
     result["is_trilingual"] = True
@@ -1719,15 +1293,13 @@ def _apply_romaji_to_segments(
 
 
 def add_romaji_to_lyrics_data(
-    lyrics_data: List[Tuple[int, str]],
-    detected_lang: Optional[str] = None,
-    filename: Optional[str] = None,
-    artist: Optional[str] = None,
-) -> List[Tuple[int, str]]:
-    """Generate romaji per line for (ts, text) lyrics.
+    lyrics_data, detected_lang=None, filename=None, artist=None
+):
+    """给 (ts, text) 形式的歌词逐行生成罗马音。
 
-    ``text`` may be "JP\\nZH" (bilingual) or "JP" (monolingual); output is
-    "JP\\nromaji\\nZH" or "JP\\nromaji". Non-Japanese input is returned as-is.
+    text 形如 "日文\n中文"（双语）或 "日文"（单语）时，
+    输出统一为 "日文\n罗马音\n中文" 或 "日文\n罗马音" 三语/双语结构。
+    非日语直接原样返回。
     """
     if not is_japanese_lyrics(
         lyrics_data, detected_lang=detected_lang, filename=filename, artist=artist
@@ -1741,12 +1313,19 @@ def add_romaji_to_lyrics_data(
         if not _KANA_RE.search(orig):
             out.append((ts, text))
             continue
+
+        # 已有罗马音：保持原文结构不变，避免把译文挤到第 4 行后被截断丢失。
+        if len(lines) >= 2 and _looks_like_romaji(lines[1]):
+            out.append((ts, text))
+            continue
+
         try:
             romaji = get_romaji(orig)
         except Exception:
             romaji = ""
         if len(lines) >= 2:
-            new_text = f"{orig}\n{romaji}\n{'\n'.join(lines[1:])}".rstrip("\n")
+            rest = "\n".join(lines[1:])
+            new_text = f"{orig}\n{romaji}\n{rest}".rstrip("\n")
         else:
             new_text = f"{orig}\n{romaji}"
         out.append((ts, new_text))
@@ -1754,59 +1333,41 @@ def add_romaji_to_lyrics_data(
 
 
 # ============================================================================
-# LLM API Whole-Song Translation (OpenAI Compatible)
+# LLM API 整首翻译 (OpenAI 兼容)
 # ============================================================================
 
 
 def translate_with_llm_api(
-    lyrics_data: List[Tuple[int, str]],
-    api_config: Dict[str, Any],
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-    detected_lang: Optional[str] = None,
-    whisper_model_size: str = "medium",
-) -> Dict[str, Any]:
+    lyrics_data,
+    api_config,
+    audio_path,
+    local_model_dir=None,
+    detected_lang=None,
+    whisper_model_size="large-v3",
+):
     """
-    Send timestamped lyrics to an LLM API (OpenAI-compatible) for whole-song translation.
-
-    Parameters
-    ----------
-    lyrics_data : list of (int, str)
-        Timestamped lyrics.
-    api_config : dict
-        Must contain "endpoint", "model", "api_key".
-    audio_path : str
-        Path to audio file (for fallback).
-    local_model_dir : str or None
-        Local model directory for fallback.
-    detected_lang : str or None
-        Language code.
-    whisper_model_size : str
-        Whisper model size for fallback detection.
-
-    Returns
-    -------
-    dict
-        Segments result.
+    将整首带时间戳歌词一次性发给 LLM API 翻译 (OpenAI 兼容端点)。
+    返回结构化 segments。
     """
-    endpoint = api_config.get("endpoint", "http://127.0.0.1:11435/v1/chat/completions")
+    endpoint = api_config.get("endpoint")
     model_name = api_config.get("model")
     if not model_name:
-        raise ValueError("api_config missing 'model'")
-    provider = api_config.get("provider", "openai")
+        raise ValueError("api_config 缺少 'model'")
+    provider = api_config.get("provider", "")
     timeout = api_config.get("timeout", 120)
     temperature = api_config.get("temperature", 0.7)
-    response_format = api_config.get("response_format")
+    response_format = api_config.get("response_format", {"type": "json_object"})
     max_tokens = api_config.get("max_tokens")
 
+    # 构建带时间戳的歌词文本
     lyrics_text = "".join(f"{_format_timestamp(ts)}{txt}\n" for ts, txt in lyrics_data)
 
     prompt = api_config.get(
         "prompt",
-        "Strictly translate each line of the following lyrics into Simplified Chinese. "
-        "Rules: input `[timestamp]original`, output `[same timestamp]Chinese`. "
-        "One line per line, same number of lines, no merging or extra text. "
-        "Output translations only.\n",
+        "严格逐行翻译下面每一行日文歌词为简体中文。"
+        "规则：输入行 `[时间戳]日文`，输出 `[相同时间戳]中文`。"
+        "一行对一行，多少行就输出多少行，绝不合并、绝不加说明、绝不输出任何解释。"
+        "只输出译文。\n",
     )
 
     messages = [{"role": "user", "content": f"{prompt}\n{lyrics_text}"}]
@@ -1820,7 +1381,7 @@ def translate_with_llm_api(
         payload["response_format"] = response_format
 
     try:
-        logger.info(f"Calling {provider} API to translate full song ({len(lyrics_data)} lines)")
+        logger.info(f"调用 {provider} API 翻译整首歌词 ({len(lyrics_data)} 行)")
         resp = requests.post(
             endpoint,
             headers={
@@ -1831,26 +1392,30 @@ def translate_with_llm_api(
             timeout=timeout,
         )
         if resp.status_code != 200:
-            raise Exception(f"API request failed: {resp.status_code}")
+            raise Exception(f"API 请求失败: {resp.status_code}")
         result = resp.json()
         translated_text = result["choices"][0]["message"]["content"]
         return parse_llm_translation(lyrics_data, translated_text, api_config)
     except Exception as e:
-        logger.error(f"{provider} API translation failed: {e}")
+        logger.error(f"{provider} API 翻译失败: {e}")
         return translate_line_by_line_fallback(
-            lyrics_data, audio_path, local_model_dir, detected_lang, whisper_model_size,
+            lyrics_data,
+            audio_path,
+            local_model_dir,
+            detected_lang,
+            whisper_model_size,
         )
 
 
 def translate_line_by_line_fallback(
-    lyrics_data: List[Tuple[int, str]],
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-    detected_lang: Optional[str] = None,
-    whisper_model_size: str = "medium",
-) -> Dict[str, Any]:
-    """Fallback to local model line-by-line translation when API fails."""
-    logger.warning("API translation failed, falling back to line-by-line")
+    lyrics_data,
+    audio_path,
+    local_model_dir=None,
+    detected_lang=None,
+    whisper_model_size="large-v3",
+):
+    """API 翻译失败时回退到本地模型逐行翻译。"""
+    logger.warning("API 翻译失败，回退到逐行翻译")
     if detected_lang is None:
         detected_lang = detect_language(audio_path, whisper_model_size)
     if detected_lang == "zh":
@@ -1870,17 +1435,18 @@ def translate_line_by_line_fallback(
             "source": "existing_chinese",
         }
     return process_lyrics_with_translation(
-        lyrics_data, audio_path, local_model_dir,
-        "line_by_line", None, detected_lang, whisper_model_size,
+        lyrics_data,
+        audio_path,
+        local_model_dir,
+        "line_by_line",
+        None,
+        detected_lang,
+        whisper_model_size,
     )
 
 
-def parse_llm_translation(
-    lyrics_data: List[Tuple[int, str]],
-    translated_text: str,
-    api_config: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Parse LLM API translation response: try JSON first, then line-by-line alignment."""
+def parse_llm_translation(lyrics_data, translated_text, api_config=None):
+    """解析 API 返回的翻译结果: 优先 JSON，回退逐行对齐。"""
     json_segments = _parse_llm_json(lyrics_data, translated_text)
     if json_segments is not None:
         return json_segments
@@ -1906,15 +1472,13 @@ def parse_llm_translation(
         }
 
     logger.warning(
-        f"API returned {len(lines)} lines vs original {len(lyrics_data)} lines, smart-matching"
+        f"API 返回行数 ({len(lines)}) 与原文 ({len(lyrics_data)}) 不匹配，智能对齐"
     )
     return smart_match_translation(lyrics_data, lines)
 
 
-def _parse_llm_json(
-    lyrics_data: List[Tuple[int, str]], translated_text: str
-) -> Optional[Dict[str, Any]]:
-    """Try parsing LLM API response as JSON and match by original text."""
+def _parse_llm_json(lyrics_data, translated_text):
+    """尝试将 API 返回解析为 JSON 并按原文内容匹配时间戳。"""
     text = translated_text.strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -1959,7 +1523,7 @@ def _parse_llm_json(
                     ts = cand_ts
                     break
         if ts is None:
-            logger.warning(f"JSON translation unmatched: {orig!r}")
+            logger.warning(f"JSON 翻译未匹配到原文: {orig!r}")
             continue
         segments.append(
             {
@@ -1977,12 +1541,10 @@ def _parse_llm_json(
     }
 
 
-def smart_match_translation(
-    lyrics_data: List[Tuple[int, str]], translated_lines: List[str]
-) -> Dict[str, Any]:
-    """Smart-align translation lines to original lyrics by timestamp + sequence."""
-    by_time: Dict[int, str] = {}
-    untimed: List[str] = []
+def smart_match_translation(lyrics_data, translated_lines):
+    """行数不匹配时按时间戳 + 顺序智能对齐。"""
+    by_time = {}
+    untimed = []
     for line in translated_lines:
         line = line.strip()
         if not line:
@@ -2025,26 +1587,26 @@ def smart_match_translation(
 
 
 # ============================================================================
-# Multi-GPU Local Translation
+# 多 GPU 本地翻译
 # ============================================================================
 
 
 def translate_with_local_model_multi_gpu(
-    transcription: Dict[str, Any],
-    detected_lang: str,
-    local_model_dir: Optional[str],
-    device: Optional[str],
-) -> Dict[str, Any]:
-    """Multi-GPU optimized local model translation for Whisper transcriptions."""
+    transcription, detected_lang, local_model_dir, device
+):
+    """多 GPU 优化的本地模型翻译。"""
     if device is None:
         device = _get_gpu_manager().device
     model_config = get_model_config(local_model_dir)
     tokenizer, model = load_translation_model(
-        model_config.get("model_name", ""), local_model_dir, device
+        model_config["model_name"], local_model_dir, device
     )
-    src_lang, tgt_lang = _configure_tokenizer_lang(tokenizer, model_config, detected_lang)
+    src_lang, tgt_lang = _configure_tokenizer_lang(
+        tokenizer, model_config, detected_lang
+    )
     forced_bos_id = _get_forced_bos_id(tokenizer, tgt_lang, model_config["is_nllb"])
 
+    # 按段打包翻译
     seg_texts = [
         s["text"].strip()
         for s in transcription["segments"]
@@ -2053,7 +1615,7 @@ def translate_with_local_model_multi_gpu(
     chunks = _pack_chunks(seg_texts, model_config["chunk_size"])
 
     translated_chunks = []
-    for chunk in tqdm(chunks, desc="Translation progress"):
+    for chunk in tqdm(chunks, desc="翻译进度"):
         encoded = tokenizer(chunk, return_tensors="pt", padding=True).to(device)
         generated = _generate_translation(model, encoded, forced_bos_id)
         translated_chunks.append(
@@ -2062,8 +1624,9 @@ def translate_with_local_model_multi_gpu(
 
     translated_text = " ".join(translated_chunks)
 
+    # 逐段翻译保留时间戳
     segments = []
-    for seg in tqdm(transcription["segments"], desc="Segment translation"):
+    for seg in tqdm(transcription["segments"], desc="分段翻译"):
         encoded = tokenizer(seg["text"], return_tensors="pt", padding=True).to(device)
         generated = _generate_translation(model, encoded, forced_bos_id)
         trans = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
@@ -2079,6 +1642,7 @@ def translate_with_local_model_multi_gpu(
     del model
     cleanup_gpu()
 
+    # 繁简转换
     try:
         from zhconv import convert
 
@@ -2096,8 +1660,8 @@ def translate_with_local_model_multi_gpu(
     }
 
 
-def _pack_chunks(texts: List[str], max_chars: int) -> List[str]:
-    """Pack text list into chunks respecting max character limit."""
+def _pack_chunks(texts, max_chars):
+    """将文本列表按字符上限打包为 chunk。"""
     chunks = []
     cur = ""
     for t in texts:
@@ -2112,34 +1676,15 @@ def _pack_chunks(texts: List[str], max_chars: int) -> List[str]:
 
 
 # ============================================================================
-# Demucs Vocal Separation
+# Demucs 人声分离
 # ============================================================================
 
 
-def separate_vocals_with_demucs(
-    audio_path: str,
-    output_dir: Optional[str] = None,
-    demucs_config: Optional[Dict[str, Any]] = None,
-) -> Optional[str]:
-    """
-    Use Demucs to separate vocals from music.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    output_dir : str or None
-        Output directory. Uses temp dir if None.
-    demucs_config : dict or None
-        Demucs configuration dict.
-
-    Returns
-    -------
-    str or None
-        Path to the separated vocals file, or None on failure.
-    """
-    if not DEMUCS_AVAILABLE:
-        logger.warning("Demucs not available, skipping vocal separation")
+def separate_vocals_with_demucs(audio_path, output_dir=None, demucs_config=None):
+    """使用 Demucs 从音乐中分离人声。返回人声文件路径或 None。"""
+    demucs_api = _get_demucs_api()
+    if not demucs_api:
+        logger.warning("Demucs 不可用，跳过人声分离")
         return None
     cfg = demucs_config or DEMUCS_CONFIG
     if not cfg.get("enabled", True):
@@ -2147,7 +1692,7 @@ def separate_vocals_with_demucs(
 
     try:
         logger.info("=" * 50)
-        logger.info(f"Demucs vocal separation: model={cfg['model']}")
+        logger.info(f"Demucs 人声分离: 模型={cfg['model']}")
         device = cfg.get("device", "auto")
         if device == "auto":
             device = get_device()
@@ -2170,21 +1715,23 @@ def separate_vocals_with_demucs(
             segment=cfg.get("segment"),
             shifts=cfg.get("shifts", 1),
         )
-        logger.info("Separating vocals...")
+        logger.info("正在分离人声...")
 
-        result_holder: List[Any] = [None]
-        error_holder: List[Any] = [None]
+        import threading as _threading
 
-        def _run_separation() -> None:
+        result_holder = [None]
+        error_holder = [None]
+
+        def _run_separation():
             try:
                 result_holder[0] = separator.separate_audio_file(Path(audio_path))
             except Exception as ex:
                 error_holder[0] = ex
 
-        thread = threading.Thread(target=_run_separation, daemon=True)
+        thread = _threading.Thread(target=_run_separation, daemon=True)
         thread.start()
 
-        with tqdm(desc="Demucs vocal separation", bar_format="{desc}: {elapsed}") as pbar:
+        with tqdm(desc="Demucs 分离人声", bar_format="{desc}: {elapsed}") as pbar:
             while thread.is_alive():
                 pbar.update(0)
                 thread.join(0.1)
@@ -2197,56 +1744,55 @@ def separate_vocals_with_demucs(
             os.path.splitext(os.path.basename(audio_path))[0] + "_vocals.wav"
         )
         vocal_path = os.path.join(output_dir, vocal_filename)
-        demucs_api.save_audio(
+        _get_demucs_api().save_audio(
             stems["vocals"],
             vocal_path,
             samplerate=separator.samplerate,
             bits_per_sample=24,
         )
-        logger.info(f"Vocal separation complete → {vocal_path}")
+        logger.info(f"人声分离完成 → {vocal_path}")
         return vocal_path
     except Exception as e:
-        logger.warning(f"Demucs vocal separation failed: {e}")
+        logger.warning(f"Demucs 人声分离失败: {e}")
         return None
 
 
 # ============================================================================
-# VAD (Voice Activity Detection)
+# VAD 语音检测
 # ============================================================================
 
-_vad_pipeline_cache: Any = None
+_vad_pipeline_cache = None
 
 
-def _get_vad_pipeline() -> Any:
-    """Load pyannote VAD pipeline (local first, with caching)."""
+def _get_vad_pipeline():
+    """加载 pyannote VAD pipeline (本地优先，带缓存)。"""
     global _vad_pipeline_cache
     if _vad_pipeline_cache is not None:
         return _vad_pipeline_cache
 
-    logger.info("Loading pyannote VAD model...")
+    logger.info("加载 pyannote VAD 模型...")
     os.environ.setdefault("HF_ENDPOINT", VAD_MODEL_CONFIG["hf_mirror"])
     model_dir = VAD_MODEL_CONFIG["local_path"]
 
-    if model_dir:
-        local_bin = os.path.join(model_dir, "pytorch_model.bin")
-        if os.path.isfile(local_bin):
-            try:
-                from pyannote.audio import Model
+    local_bin = os.path.join(model_dir, "pytorch_model.bin")
+    if os.path.isfile(local_bin):
+        try:
+            from pyannote.audio import Model
 
-                vad_model = Model.from_pretrained(local_bin, strict=False)
-                _vad_pipeline_cache = VoiceActivityDetection(segmentation=vad_model)
-                _vad_pipeline_cache.instantiate(
-                    {
-                        "onset": 0.5,
-                        "offset": 0.5,
-                        "min_duration_on": 0.0,
-                        "min_duration_off": 0.0,
-                    }
-                )
-                logger.info("pyannote VAD local model loaded successfully")
-                return _vad_pipeline_cache
-            except Exception as e:
-                logger.warning(f"Local VAD load failed: {e}")
+            vad_model = Model.from_pretrained(local_bin, strict=False)
+            _vad_pipeline_cache = VoiceActivityDetection(segmentation=vad_model)
+            _vad_pipeline_cache.instantiate(
+                {
+                    "onset": 0.5,
+                    "offset": 0.5,
+                    "min_duration_on": 0.0,
+                    "min_duration_off": 0.0,
+                }
+            )
+            logger.info("pyannote VAD 本地模型加载成功")
+            return _vad_pipeline_cache
+        except Exception as e:
+            logger.warning(f"本地 VAD 加载失败: {e}")
 
     try:
         from pyannote.audio import Pipeline
@@ -2255,14 +1801,13 @@ def _get_vad_pipeline() -> Any:
             VAD_MODEL_CONFIG["model_name"],
             use_auth_token=False,
         )
-        logger.info("pyannote VAD online model loaded successfully")
+        logger.info("pyannote VAD 在线模型加载成功")
     except Exception as e:
-        logger.warning(f"pyannote VAD online load failed: {e}")
+        logger.warning(f"pyannote VAD 在线加载失败: {e}")
     return _vad_pipeline_cache
 
 
-def _release_vad_pipeline() -> None:
-    """Release cached VAD pipeline and free GPU memory."""
+def _release_vad_pipeline():
     global _vad_pipeline_cache
     if _vad_pipeline_cache is not None:
         del _vad_pipeline_cache
@@ -2270,14 +1815,16 @@ def _release_vad_pipeline() -> None:
         cleanup_gpu()
 
 
-def _get_speech_segments_webrtcvad(audio_path: str) -> List[Tuple[float, float]]:
-    """Detect speech segments using webrtcvad (pure local fallback)."""
-    logger.info("Running webrtcvad speech detection...")
+def _get_speech_segments_webrtcvad(audio_path):
+    """webrtcvad 检测语音段 (纯本地 fallback)。"""
+    logger.info("运行 webrtcvad 检测语音段...")
     waveform, sr = torchaudio.load(audio_path)
     if waveform.shape[0] > 1:
         waveform = waveform.mean(dim=0, keepdim=True)
     if sr != 16000:
-        waveform = torchaudio.transforms.Resample(orig_freq=sr, new_freq=16000)(waveform)
+        waveform = torchaudio.transforms.Resample(orig_freq=sr, new_freq=16000)(
+            waveform
+        )
         sr = 16000
     audio_data = (waveform.numpy().squeeze() * 32767).astype(np.int16)
 
@@ -2304,7 +1851,7 @@ def _get_speech_segments_webrtcvad(audio_path: str) -> List[Tuple[float, float]]
         prev = ft
     segments.append((seg_start, prev + frame_ms / 1000))
 
-    # Merge short gaps
+    # 合并短间隙
     merged = []
     if segments:
         ms_, me_ = segments[0]
@@ -2317,26 +1864,22 @@ def _get_speech_segments_webrtcvad(audio_path: str) -> List[Tuple[float, float]]
         merged.append((ms_, me_))
 
     total_speech = sum(e - s for s, e in merged)
-    logger.info(f"   VAD detected {len(merged)} speech segments, total {total_speech:.1f}s")
+    logger.info(f"   VAD 检测到 {len(merged)} 个语音段，总时长 {total_speech:.1f}s")
     return merged
 
 
-def _get_speech_segments_from_vad(
-    audio_path: str, vad_pipeline: Any
-) -> List[Tuple[float, float]]:
-    """Run pyannote VAD on clean vocals, return speech segment timeline."""
-    logger.info("Running pyannote VAD speech detection...")
+def _get_speech_segments_from_vad(audio_path, vad_pipeline):
+    """对纯净人声运行 pyannote VAD，返回语音段时间线。"""
+    logger.info("运行 pyannote VAD 检测语音段时间线...")
     vad_result = vad_pipeline(audio_path)
     segments = [(r.start, r.end) for r in vad_result.get_timeline().support()]
     total_speech = sum(e - s for s, e in segments)
-    logger.info(f"   VAD detected {len(segments)} speech segments, total {total_speech:.1f}s")
+    logger.info(f"   VAD 检测到 {len(segments)} 个语音段，总时长 {total_speech:.1f}s")
     return segments
 
 
-def _merge_speech_segments(
-    speech_segments: List[Tuple[float, float]], merge_gap: float = 2.0
-) -> List[Tuple[float, float]]:
-    """Merge overlapping or close-proximity VAD segments into contiguous blocks."""
+def _merge_speech_segments(speech_segments, merge_gap=2.0):
+    """合并重叠或短间隔的 VAD 语音段为互不相交的连续块。"""
     if not speech_segments:
         return []
     sorted_segs = sorted(speech_segments, key=lambda s: s[0])
@@ -2350,18 +1893,45 @@ def _merge_speech_segments(
             block_start, block_end = seg_start, seg_end
     merged_blocks.append((block_start, block_end))
     logger.info(
-        f"   Merged: {len(speech_segments)} → {len(merged_blocks)} contiguous speech blocks"
+        f"   合并后: {len(speech_segments)} → {len(merged_blocks)} 个连续语音块"
     )
     return merged_blocks
 
 
+def _merge_tail_short_blocks(merged_blocks, min_duration=15.0, max_gap=6.0):
+    """把尾部过短的语音块合并到前一块，改善短块识别质量。
+
+    whisper（含 large-v3 / large-v3-turbo）对孤立短块——尤其是音乐尾奏里
+    VAD 切出的碎片段——容易幻觉乱词（本例中 11.4s 的尾块被两路都识别崩了）。
+    若末块时长 < min_duration 且与前块间隔 < max_gap，则并入前块，
+    让模型拿到更完整的上文，减少幻觉。
+    """
+    if len(merged_blocks) < 2:
+        return merged_blocks
+    blocks = list(merged_blocks)
+    last_start, last_end = blocks[-1]
+    last_dur = last_end - last_start
+    if last_dur >= min_duration:
+        return blocks
+
+    prev_start, prev_end = blocks[-2]
+    gap = last_start - prev_end
+    if gap > max_gap:
+        return blocks
+
+    blocks[-2] = (prev_start, max(prev_end, last_end))
+    blocks.pop()
+    logger.info(
+        f"   尾部短块合并: 末块 {last_dur:.1f}s 并入前块 → 前块时长 "
+        f"{blocks[-1][1] - blocks[-1][0]:.1f}s"
+    )
+    return blocks
+
+
 def _transcribe_single_block_with_fallback(
-    whisper_model: Any,
-    block_path: str,
-    whisper_options: Dict[str, Any],
-    block_duration: float,
-) -> Tuple[List[Dict[str, Any]], float]:
-    """Transcribe a single speech block with hallucination fallback strategies."""
+    whisper_model, block_path, whisper_options, block_duration
+):
+    """转录单个语音块，并在疑似幻觉时用策略 C/D 回退重试。"""
     t_start = time.time()
     result = whisper_model.transcribe(block_path, **whisper_options)
     elapsed = time.time() - t_start
@@ -2373,15 +1943,15 @@ def _transcribe_single_block_with_fallback(
     decoding_speed = total_frames / elapsed if elapsed > 0 else 0
 
     logger.info(
-        f"      → Transcription returned: {len(segs)} segments, {chars} chars "
-        f"(took {elapsed:.1f}s, {chars_per_sec:.1f} chars/s, decode {decoding_speed:.0f} fps)"
+        f"      → 转录返回: {len(segs)} 个段, {chars} 字符 "
+        f"(耗时 {elapsed:.1f}s, {chars_per_sec:.1f} 字符/秒, 解码 {decoding_speed:.0f} fps)"
     )
 
     is_hallucination = (chars_per_sec < 1.0) and (decoding_speed > 500)
     if not is_hallucination:
         return segs, elapsed
 
-    logger.warning(f"   ⚠️ Suspected hallucination: {chars_per_sec:.1f} chars/s → retrying")
+    logger.warning(f"   ⚠️ 疑似幻觉: {chars_per_sec:.1f} 字符/秒 → 回退重试")
 
     fallback_c = dict(whisper_options)
     fallback_c["temperature"] = 0.0
@@ -2406,37 +1976,17 @@ def _transcribe_single_block_with_fallback(
 
     candidates = [(chars, segs), (chars_c, segs_c), (chars_d, segs_d)]
     best_chars, best_segs = max(candidates, key=lambda x: x[0])
-    logger.info(f"   ℹ️ Selected best result: {best_chars} chars")
+    logger.info(f"   ℹ️ 选择最优结果: {best_chars} 字符")
     return best_segs, elapsed
 
 
-def _transcribe_vad_guided(
-    whisper_model: Any,
-    audio_path: str,
-    whisper_options: Dict[str, Any],
-    vad_pipeline: Any = None,
-) -> Dict[str, Any]:
-    """
-    VAD-guided transcription by natural speech blocks.
+def _split_speech_blocks(audio_path, vad_pipeline=None):
+    """VAD 切分人声音频为自然块，返回 (chunks, tmpdir)。
 
-    Each block is transcribed independently with timestamps anchored to the
-    block's original position in the audio.
-
-    Parameters
-    ----------
-    whisper_model : Any
-        Loaded Whisper model.
-    audio_path : str
-        Path to audio file.
-    whisper_options : dict
-        Options passed to whisper.transcribe().
-    vad_pipeline : Any or None
-        Pre-loaded pyannote VAD pipeline.
-
-    Returns
-    -------
-    dict
-        With "text", "segments", "language".
+    chunks 为 [(block_start, block_end, chunk_path), ...]，按时间递增，
+    时间戳为「在原音频中的绝对时间（秒）」。本地 Whisper 与 Groq API
+    共用同一份切片，保证两路转录工作流一致（都能经 VAD 切片后再送模型，
+    避免 Groq 收到整段长音频触发 413 长度超限）。
     """
     waveform, sr = torchaudio.load(audio_path)
     if waveform.shape[0] > 1:
@@ -2450,41 +2000,61 @@ def _transcribe_vad_guided(
     if vad_pipeline is not None:
         speech_segments = _get_speech_segments_from_vad(audio_path, vad_pipeline)
     else:
-        logger.warning("pyannote VAD unavailable, using webrtcvad fallback")
+        logger.warning("pyannote VAD 不可用，使用 webrtcvad 替代")
         speech_segments = _get_speech_segments_webrtcvad(audio_path)
 
     if not speech_segments:
-        logger.info("VAD detected no speech, likely instrumental")
+        logger.info("VAD 未检测到语音，可能是纯音乐")
+        return [], None
+
+    merged_blocks = _merge_speech_segments(speech_segments)
+    merged_blocks = _merge_tail_short_blocks(merged_blocks)
+    tmpdir = tempfile.mkdtemp(prefix="whisper_blocks_")
+    chunks = []
+
+    for bi, (block_start, block_end) in enumerate(merged_blocks):
+        block_duration = block_end - block_start
+        start_sample = int(block_start * sr)
+        end_sample = int(min(block_end * sr, len(waveform)))
+        chunk = waveform[start_sample:end_sample]
+
+        if chunk.numel() == 0 or chunk.abs().max() < 0.001:
+            continue
+
+        chunk_path = os.path.join(tmpdir, f"block_{bi:04d}.wav")
+        torchaudio.save(chunk_path, chunk.unsqueeze(0), sr)
+        logger.info(
+            f"   🎤 切块 {bi}: {block_start:.1f}s → {block_end:.1f}s (时长 {block_duration:.1f}s)"
+        )
+        chunks.append((block_start, block_end, chunk_path))
+
+    return chunks, tmpdir
+
+
+def _transcribe_vad_guided(
+    whisper_model, audio_path, whisper_options, vad_pipeline=None
+):
+    """VAD 引导的按自然块转录 —— 每块独立转录，时间戳锚定到块的原始起点。"""
+    chunks, tmpdir = _split_speech_blocks(audio_path, vad_pipeline=vad_pipeline)
+
+    if not chunks:
         return {
             "text": "",
             "segments": [],
             "language": whisper_options.get("language", ""),
         }
 
-    merged_blocks = _merge_speech_segments(speech_segments)
-    tmpdir = tempfile.mkdtemp(prefix="whisper_blocks_")
     all_segments = []
     total_time = 0.0
 
     try:
-        for bi, (block_start, block_end) in enumerate(merged_blocks):
+        for block_start, block_end, chunk_path in chunks:
             block_duration = block_end - block_start
-            start_sample = int(block_start * sr)
-            end_sample = int(min(block_end * sr, len(waveform)))
-            chunk = waveform[start_sample:end_sample]
-
-            if chunk.numel() == 0 or chunk.abs().max() < 0.001:
-                continue
-
-            chunk_path = os.path.join(tmpdir, f"block_{bi:04d}.wav")
-            torchaudio.save(chunk_path, chunk.unsqueeze(0), sr)
-
-            logger.info(
-                f"   🎤 Transcribing block {bi}: {block_start:.1f}s → {block_end:.1f}s "
-                f"(duration {block_duration:.1f}s)"
-            )
             segs, elapsed = _transcribe_single_block_with_fallback(
-                whisper_model, chunk_path, whisper_options, block_duration,
+                whisper_model,
+                chunk_path,
+                whisper_options,
+                block_duration,
             )
             total_time += elapsed
 
@@ -2495,7 +2065,10 @@ def _transcribe_vad_guided(
                 if not text or len(text) <= 1:
                     continue
                 if text in (
-                    "歌詞", "歌词", "lyrics", "♪",
+                    "歌詞",
+                    "歌词",
+                    "lyrics",
+                    "♪",
                     "ご視聴ありがとうございました",
                 ):
                     continue
@@ -2512,7 +2085,7 @@ def _transcribe_vad_guided(
     all_segments.sort(key=lambda s: s["start"])
     full_text = " ".join(s["text"] for s in all_segments)
     logger.info(
-        f"   ✅ VAD-guided transcription complete: {len(all_segments)} segments ({total_time:.1f}s)"
+        f"   ✅ 按自然块转录完成: {len(all_segments)} 个段落 ({total_time:.1f}s)"
     )
     return {
         "text": full_text,
@@ -2521,10 +2094,8 @@ def _transcribe_vad_guided(
     }
 
 
-def _merge_segments_for_translation(
-    segments: List[Dict[str, Any]], max_gap: float = 0.8, max_chars: int = 120
-) -> List[Dict[str, Any]]:
-    """Merge temporally adjacent segments into complete lyric lines for better translation."""
+def _merge_segments_for_translation(segments, max_gap=0.8, max_chars=120):
+    """把时间上紧密相邻的碎段合并为完整歌词句，提升翻译质量。"""
     if not segments:
         return []
     merged = []
@@ -2543,109 +2114,62 @@ def _merge_segments_for_translation(
 
 
 # ============================================================================
-# Safe File Operations / Output File Checks
+# 安全歌词检查 / 文件操作包装
 # ============================================================================
 
 
 def safe_check_and_process_existing_lyrics(
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    whisper_model_size: str = "medium",
-) -> Optional[Dict[str, Any]]:
-    """
-    Safe lyric check: skip missing/empty files, auto-repair corrupt MP3 headers.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    local_model_dir : str or None
-        Local translation model directory.
-    translation_mode : str
-        Translation mode.
-    llm_api_config : dict or None
-        LLM API config.
-    whisper_model_size : str
-        Whisper model size.
-
-    Returns
-    -------
-    dict or None
-        Lyrics result if found, None otherwise.
-    """
+    audio_path,
+    local_model_dir=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    whisper_model_size="large-v3",
+):
+    """安全的歌词检查：文件不存在/为空直接跳过，损坏 MP3 自动修复后重试。"""
     if not os.path.exists(audio_path):
-        logger.warning(f"File not found: {audio_path}")
+        logger.warning(f"文件不存在: {audio_path}")
         return None
     if os.path.getsize(audio_path) == 0:
-        logger.warning(f"File is empty: {audio_path}")
+        logger.warning(f"文件为空: {audio_path}")
         return None
     audio = _safe_open_audio(audio_path)
     if audio is None:
-        logger.warning(f"Cannot recognize audio file: {audio_path}")
+        logger.warning(f"无法识别音频文件: {audio_path}")
         return None
     return check_and_process_existing_lyrics(
-        audio_path, local_model_dir, translation_mode,
-        llm_api_config, whisper_model_size=whisper_model_size,
+        audio_path,
+        local_model_dir,
+        translation_mode,
+        llm_api_config,
+        whisper_model_size=whisper_model_size,
     )
 
 
-def safe_file_operation(
-    audio_path: str, operation_func: Callable, *args: Any, **kwargs: Any
-) -> Any:
-    """
-    Safe file operation wrapper: auto-repair corrupt MP3 and retry once.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    operation_func : callable
-        The operation function to execute.
-    *args, **kwargs
-        Arguments for the operation function.
-
-    Returns
-    -------
-    Any
-        Return value of operation_func, or None on failure.
-    """
+def safe_file_operation(audio_path, operation_func, *args, **kwargs):
+    """安全的文件操作包装：损坏 MP3 自动修复后重试一次操作。"""
     if not os.path.exists(audio_path):
-        logger.warning(f"File not found: {audio_path}")
+        logger.warning(f"文件不存在: {audio_path}")
         return None
     if os.path.getsize(audio_path) == 0:
-        logger.warning(f"File is empty: {audio_path}")
+        logger.warning(f"文件为空: {audio_path}")
         return None
     try:
         return operation_func(audio_path, *args, **kwargs)
     except Exception as e:
         if audio_path.lower().endswith(".mp3") and _is_mp3_header_error(e):
-            logger.info("Detected MP3 header error, attempting auto-repair...")
+            logger.info("检测到 MP3 文件头错误，尝试自动修复...")
             ok, _, err = repair_mp3_file(audio_path)
             if ok:
-                logger.info("File repaired successfully, retrying operation...")
+                logger.info("文件修复成功，重新执行操作...")
                 return operation_func(audio_path, *args, **kwargs)
-            logger.error(f"MP3 repair failed: {err}")
+            logger.error(f"MP3 修复失败: {err}")
             return None
-        logger.warning(f"File operation error: {e}")
+        logger.warning(f"文件操作出错: {e}")
         return None
 
 
-def check_output_file_complete(audio_path: str) -> bool:
-    """
-    Check if the output file already exists and has complete lyrics.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to the source audio file.
-
-    Returns
-    -------
-    bool
-        True if output exists and contains complete lyrics or instrumental tags.
-    """
+def check_output_file_complete(audio_path):
+    """检查输出目录是否已有处理完成的文件（含 M4A→MP3 映射与纯音乐特殊标签）。"""
     audio_output_dir = os.path.join(os.path.dirname(audio_path), "audio_with_lyrics")
     base_name = os.path.basename(audio_path)
     name, ext = os.path.splitext(base_name)
@@ -2656,9 +2180,9 @@ def check_output_file_complete(audio_path: str) -> bool:
     if not os.path.exists(output_path):
         return False
 
-    def check_audio_file(file_path: str) -> Any:
+    def check_audio_file(file_path):
         try:
-            audio = MutagenFile(file_path)
+            audio = File(file_path)
             if audio is None:
                 return False
             if audio.tags and isinstance(audio.tags, ID3):
@@ -2670,9 +2194,9 @@ def check_output_file_complete(audio_path: str) -> bool:
                         and sylt[0].text
                         and sylt[0].text[0][0] == "纯音乐 (Instrumental)"
                     ):
-                        logger.info(f"File is processed instrumental: {output_path}")
+                        logger.info(f"文件是已处理的纯音乐: {output_path}")
                     else:
-                        logger.info(f"File processed with complete lyrics: {output_path}")
+                        logger.info(f"文件已处理且包含完整歌词: {output_path}")
                     return True
             elif isinstance(audio, FLAC) and audio.tags:
                 has_synced = any(
@@ -2694,94 +2218,465 @@ def check_output_file_complete(audio_path: str) -> bool:
                         unsynced_text == "纯音乐 (Instrumental)"
                         and "纯音乐 (Instrumental)" in synced_text
                     ):
-                        logger.info(f"File is processed instrumental: {output_path}")
+                        logger.info(f"文件是已处理的纯音乐: {output_path}")
                     else:
-                        logger.info(f"File processed with complete lyrics: {output_path}")
+                        logger.info(f"文件已处理且包含完整歌词: {output_path}")
                     return True
-            logger.info(f"File exists but without complete lyrics: {output_path}")
+            logger.info(f"文件已存在但不包含完整歌词: {output_path}")
             return False
         except Exception as e:
-            logger.warning(f"Error checking output file: {e}")
+            logger.warning(f"检查输出文件时出错: {e}")
             return False
 
-    return safe_file_operation(output_path, check_audio_file) or False
+    return safe_file_operation(output_path, check_audio_file)
 
 
 # ============================================================================
-# Main Processing Entry
+# romaji_only 子模式：仅对已有歌词补罗马音
+# ============================================================================
+
+
+_METADATA_START = (
+    "作词作曲", "作詞作曲", "词曲", "詞曲", "作词", "作詞", "作曲",
+    "编曲", "編曲", "演唱", "歌手", "制作人", "製作人", "混音师", "混音師",
+    "混音工程师", "混音工程師", "混音",
+)
+
+
+def _is_metadata_line(text):
+    """判断一行是否为元数据行（作词/作曲/编曲/歌手/制作人/混音等）。
+
+    用 startswith 而非子串匹配，避免误删歌词正文中含这些词的行。
+    text 可能形如 "作词 : 未知瑠"、"作詞・作曲・編曲"、"制作人 : xxx"、
+    "作词作曲 李宗盛"、"混音师" 等。
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    # 处理 "作词 : xxx"、"作詞・作曲"、"制作人/xxx"、"作词作曲 李宗盛" 等复合形式
+    for kw in _METADATA_START:
+        if t.startswith(kw):
+            # 元数据关键字后应紧跟分隔符（:：∶・/空格等）而非普通歌词文字，
+            # 避免 "歌手舞" 这种极端情况误判（实际歌词很少见，但保守处理）
+            rest = t[len(kw):]
+            if not rest:
+                return True
+            # 冒号类、顿号类、斜杠、空格、全角空格等分隔符
+            if rest[0] in " :：∶﹕・/｜|（）()　\t":
+                return True
+    return False
+
+
+def _looks_chinese_translation(text):
+    """判断一行是否为中文译文：含 CJK 汉字且无日文假名。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _KANA_RE.search(t):
+        return False
+    return bool(_KANJI_RE.search(t))
+
+
+def _pair_by_timestamp_tolerance(orig, trans, tolerance_ms=600):
+    """按时间戳把译文配对到原文，支持 ±tolerance_ms 容差。
+
+    原歌词与翻译段的时间戳常因来源不同而存在几十到几百毫秒的偏差
+    （如 00:03.391 vs 00:03.690），精确匹配会漏配。这里对每个原文
+    时间戳在容差窗口内找最近的译文。
+
+    原文、译文都按时间戳单调递增。外层 j 指针只前进、跳过已过期的
+    译文（对后续原文也不可能匹配）；内层用独立游标 k 在容差窗口内
+    找最近者，避免污染 j。
+    返回 {orig_ts: 译文文本}。
+    """
+    if not orig or not trans:
+        return {}
+    orig = sorted(orig)
+    trans = sorted(trans, key=lambda x: x[0])
+    n = len(trans)
+    result = {}
+    j = 0
+    for ots, _otext in orig:
+        # 跳过已过期译文：其时间戳早于当前原文 - 容差，对当前及后续原文都不可能匹配
+        while j < n and trans[j][0] < ots - tolerance_ms:
+            j += 1
+        # 在 [ots - tolerance, ots + tolerance] 窗口内找最近的译文
+        best = None
+        best_diff = tolerance_ms + 1
+        k = j
+        while k < n and trans[k][0] <= ots + tolerance_ms:
+            adiff = abs(trans[k][0] - ots)
+            if adiff < best_diff:
+                best = trans[k][1]
+                best_diff = adiff
+            k += 1
+        if best is not None:
+            result[ots] = best
+    return result
+
+
+def _extract_translation_map_from_flac_unsynced(raw_text):
+    """从 FLAC 非同步 lyrics 字段提取 {timestamp_ms: 中文译文}。
+
+    适配三种常见结构：
+      1. 「原歌词 / 翻译」双段式（各自带时间戳，按时间戳配对）
+      2. 每行带时间戳、译文用【】包裹（与原文同时间戳）
+      3. 每行带时间戳、译文为裸中文（与原文同时间戳，无【】包裹）
+    """
+    if not raw_text:
+        return {}
+
+    trans_map = {}
+
+    double_section_markers = ("原歌词", "原歌詞", "原文", "日本語", "日文",
+                              "翻译", "翻譯", "译文", "譯文", "中文")
+    has_double_marker = any(
+        any(m in line for m in double_section_markers)
+        for line in raw_text.splitlines()
+    )
+    if has_double_marker:
+        section = None
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if not line.startswith("["):
+                if line.startswith(("翻译", "翻譯", "译文", "譯文", "中文")):
+                    section = "trans"
+                elif line.startswith(("原歌词", "原歌詞", "原文", "日本語", "日文")):
+                    section = "orig"
+                continue
+            parsed = _parse_timestamp_line(line)
+            if parsed is None:
+                continue
+            ts, text = parsed
+            if section == "trans" and text:
+                if _is_metadata_line(text):
+                    continue
+                # 过滤括号注释行，如 "(歌词翻译来源为B站up主...)"
+                if text.startswith("(") or text.startswith("（"):
+                    continue
+                trans_map[ts] = text
+        return trans_map
+
+    # 单段式：按时间戳分组，优先取【】译文，否则取裸中文译文
+    by_ts = {}
+    for line in raw_text.splitlines():
+        line = line.strip()
+        parsed = _parse_timestamp_line(line)
+        if parsed is None:
+            continue
+        ts, text = parsed
+        if not text:
+            continue
+        if text.startswith(_METADATA_START):
+            continue
+        by_ts.setdefault(ts, []).append(text)
+
+    for ts, texts in by_ts.items():
+        for t in texts:
+            if t.startswith("【"):
+                trans_map[ts] = t.strip("【】").strip()
+                break
+        else:
+            for t in texts:
+                if _looks_chinese_translation(t):
+                    trans_map[ts] = t
+                    break
+    return trans_map
+
+
+def _parse_flac_unsynced_lyrics(raw_text):
+    """解析 FLAC 非同步 lyrics 字段 → [(timestamp_ms, "日文\\n罗马音\\n中文"), ...]。
+
+    支持三种常见结构：
+      1. "原歌词:" / "翻译:" 双段式（两段各自带时间戳，按时间戳配对）
+      2. 单段内嵌续行 LRC（罗马音/译文紧跟在原文行后面，没有自己的时间戳）
+      3. 纯单段普通 LRC
+
+    跳过作词/作曲/元数据行；第 2 种结构直接保留全部续行，避免把罗马音/译文丢掉。
+    """
+    if not raw_text:
+        return []
+
+    # 先判断是否存在明确的双段标记，有 → 走老分支
+    double_section_markers = ("原歌词", "原歌詞", "原文", "日本語", "日文",
+                              "翻译", "翻譯", "译文", "譯文", "中文")
+    has_double_marker = any(
+        any(m in line for m in double_section_markers)
+        for line in raw_text.splitlines()
+    )
+    if has_double_marker:
+        orig = []
+        trans = []
+        section = None  # None / "orig" / "trans"
+
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # 无时间戳行 → 段落标记识别
+            if not line.startswith("["):
+                if line.startswith(("原歌词", "原歌詞", "原文", "日本語", "日文")):
+                    section = "orig"
+                elif line.startswith(("翻译", "翻譯", "译文", "譯文", "中文")):
+                    section = "trans"
+                continue
+            parsed = _parse_timestamp_line(line)
+            if parsed is None:
+                continue  # 跳过 [by:xxx] 等元数据
+            ts, text = parsed
+            if not text:
+                continue
+            if _is_metadata_line(text):
+                continue
+            if section == "trans":
+                trans.append((ts, text))
+            else:
+                orig.append((ts, text))
+
+        if not orig:
+            return []
+
+        orig.sort(key=lambda x: x[0])
+
+        if trans:
+            trans_map = _pair_by_timestamp_tolerance(orig, trans)
+            return [
+                (ts, f"{txt}\n{trans_map[ts]}") if ts in trans_map else (ts, txt)
+                for ts, txt in orig
+            ]
+        return orig
+
+    # 无分段标记 → 用续行保留解析器处理单段，保证罗马音/译文续行不会丢
+    result = _parse_synced_with_continuations(raw_text)
+    filtered = []
+    for ts, text in result:
+        # 只过滤整行是元数据的（取首行判断），正文里的普通行不误删
+        first_line = (text or "").split("\n", 1)[0]
+        if not text.strip() or _is_metadata_line(first_line):
+            continue
+        filtered.append((ts, text))
+    return filtered
+
+
+def process_existing_lyrics_romaji_only(audio_path):
+    """仅对已有歌词补罗马音（mode 2 的 romaji_only 子模式）。
+
+    复用 mode 2 的精确日语判断（is_japanese_lyrics）与逐行内联补罗马音
+    （add_romaji_to_lyrics_data），产出与 mode 2 三语一致的 segments 结构，
+    但不做转录 / 翻译 / 语言检测。
+
+    输出 segment 结构：
+      original_text = 日文原文
+      romaji_text   = 罗马音（新增）
+      translated_text = 已有中文译文（若存在），否则为空
+    """
+    audio = _safe_open_audio(audio_path)
+    if audio is None:
+        return None
+
+    filename = os.path.basename(audio_path)
+    tags = audio.tags
+    lyrics_data = None
+    source_name = None
+
+    # ---- MP3 (ID3) ----
+    if tags and isinstance(tags, ID3):
+        sylt_frames = tags.getall("SYLT")
+        if sylt_frames and sylt_frames[0].text:
+            lyrics_data = [(ts, txt) for txt, ts in sylt_frames[0].text]
+            source_name = "sylt"
+        if lyrics_data is None:
+            uslt_frames = tags.getall("USLT")
+            if uslt_frames:
+                content = (
+                    uslt_frames[0].text if hasattr(uslt_frames[0], "text") else None
+                )
+                if content:
+                    lyrics_data = extract_lyrics_from_uslt(content)
+                    if lyrics_data:
+                        source_name = "uslt"
+
+    # ---- FLAC (Vorbis) ----
+    if lyrics_data is None and isinstance(audio, FLAC) and tags:
+        # 1) 同步歌词字段
+        for field in ["SYNCED LYRICS", "SYNCED_LYRICS", "slyrics", "SLYRICS"]:
+            if field in tags:
+                parsed = []
+                for raw in tags[field]:
+                    parsed.extend(_parse_synced_with_continuations(str(raw)))
+                if parsed:
+                    # 过滤元数据行（作词/作曲/制作人等），避免被误加罗马音或参与译文配对
+                    parsed = [
+                        (ts, txt)
+                        for ts, txt in parsed
+                        if not _is_metadata_line(txt)
+                    ]
+                    parsed.sort(key=lambda x: x[0])
+                    lyrics_data = parsed
+                    source_name = "flac_synced"
+                    break
+
+        # 2) 非同步歌词字段（lyrics / LYRICS 等），双段式解析。
+        #    若同步字段只有日文，非同步字段里还有中文译文，则按时间戳合并，
+        #    避免补罗马音时丢掉已有翻译。
+        if lyrics_data is not None:
+            unsynced = None
+            for field in ["lyrics", "LYRICS", "UNSYNCED LYRICS", "UNSYNCED_LYRICS"]:
+                if field in tags and tags[field]:
+                    unsynced = tags[field][0]
+                    break
+            if unsynced:
+                trans_map = _extract_translation_map_from_flac_unsynced(
+                    str(unsynced)
+                )
+                if trans_map:
+                    # 原文与译文时间戳可能错位，用容差配对
+                    paired = _pair_by_timestamp_tolerance(
+                        lyrics_data, list(trans_map.items())
+                    )
+                    merged = []
+                    for ts, text in lyrics_data:
+                        if ts in paired:
+                            merged.append((ts, f"{text}\n{paired[ts]}"))
+                        else:
+                            merged.append((ts, text))
+                    lyrics_data = merged
+                    source_name = "flac_synced+trans"
+        if lyrics_data is None:
+            for field in ["lyrics", "LYRICS", "UNSYNCED LYRICS", "UNSYNCED_LYRICS"]:
+                if field in tags and tags[field]:
+                    raw = tags[field][0]
+                    parsed = _parse_flac_unsynced_lyrics(raw)
+                    if parsed:
+                        lyrics_data = parsed
+                        source_name = "flac_unsynced"
+                        break
+
+    # ---- 同名外部歌词文件 ----
+    if lyrics_data is None:
+        audio_dir = os.path.dirname(audio_path)
+        audio_name = os.path.splitext(filename)[0]
+        for ext, parser in (
+            (".lrc", parse_lrc_file),
+            (".srt", parse_srt_file),
+            (".txt", parse_txt_file),
+        ):
+            cand = os.path.join(audio_dir, audio_name + ext)
+            if not os.path.exists(cand):
+                continue
+            try:
+                if ext == ".txt":
+                    lyrics_data = parser(cand, audio_path)
+                else:
+                    lyrics_data = parser(cand)
+            except Exception as e:
+                logger.warning(f"解析外部歌词失败 {cand}: {e}")
+                lyrics_data = None
+            if lyrics_data:
+                source_name = f"external_{ext[1:]}"
+                break
+
+    if not lyrics_data:
+        return None
+
+    if not is_japanese_lyrics(lyrics_data, filename=filename):
+        logger.info(f"未判定为日语歌词，跳过罗马音: {audio_path}")
+        return None
+
+    lyrics_data = add_romaji_to_lyrics_data(lyrics_data, filename=filename)
+
+    segments = []
+    for ts, text in lyrics_data:
+        parts = (text or "").split("\n", 2)
+        orig = parts[0].strip() if len(parts) >= 1 else ""
+        romaji = parts[1].strip() if len(parts) >= 2 else ""
+        trans = parts[2].strip() if len(parts) >= 3 else ""
+        # 第二行含汉字 → 是译文（英文/罗马字原文 + 中文译文），而非罗马音。
+        # 例："Are you still here?\n你还留于此地吗"。把它归位到 translated_text。
+        if romaji and _KANJI_RE.search(romaji):
+            trans = romaji if not trans else trans
+            romaji = ""
+        segments.append(
+            {
+                "start": ts / 1000.0,
+                "end": ts / 1000.0 + 3.0,
+                "original_text": orig,
+                "romaji_text": romaji,
+                "translated_text": trans,
+            }
+        )
+
+    return {
+        "segments": segments,
+        "language": "ja",
+        "is_bilingual": True,
+        "is_trilingual": False,
+        "is_romaji_only": True,
+        "source": f"{source_name}_romaji_only",
+    }
+
+
+# ============================================================================
+# 主处理入口
 # ============================================================================
 
 
 def process_audio_file(
-    audio_path: str,
-    whisper_model_size: str = "medium",
-    device: Optional[str] = None,
-    local_model_dir: Optional[str] = None,
-    vad_model_path: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    force_reprocess: bool = False,
-    manual_language: Optional[str] = None,
-    manual_is_instrumental: Optional[bool] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Process a single audio file for lyrics.
-
-    Tries to reuse existing lyrics first, otherwise detects language,
-    transcribes with Whisper, and translates.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to the audio file.
-    whisper_model_size : str
-        Whisper model size.
-    device : str or None
-        Compute device.
-    local_model_dir : str or None
-        Local translation model directory.
-    vad_model_path : str or None
-        VAD model path.
-    translation_mode : str
-        ``"line_by_line"``, ``"llm"``, or ``"context"``.
-    llm_api_config : dict or None
-        LLM API config.
-    force_reprocess : bool
-        If True, skip existing lyrics and force Whisper recognition.
-    manual_language : str or None
-        Manually specify language ("zh"/"ja"/"ko"/"en").
-    manual_is_instrumental : bool or None
-        True=force instrumental, False=force has lyrics, None=auto.
-
-    Returns
-    -------
-    dict or None
-        Processing result with segments, language, etc.
-    """
+    audio_path,
+    whisper_model_size="large-v3",
+    device=None,
+    local_model_dir=None,
+    vad_model_path=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    force_reprocess=False,
+    manual_language=None,
+    manual_is_instrumental=None,
+    romaji_only=False,
+):
+    """处理单个音频文件：先尝试现有歌词，否则检测语言 → 转录翻译。
+    force_reprocess=True 时跳过已有歌词，强制走 Whisper 识别+翻译流程。
+    manual_language: 手动指定语言 ("zh"/"ja"/"ko"/"en")，跳过自动检测。
+    manual_is_instrumental: True=强制纯音乐, False=强制有歌词, None=自动。
+    romaji_only: True 时仅对已有歌词补罗马音，不转录、不翻译。"""
     if device is None:
         device = get_device()
 
+    if romaji_only:
+        existing = process_existing_lyrics_romaji_only(audio_path)
+        if existing:
+            return existing
+        logger.info(f"romaji_only 模式：无可用歌词或非日语，跳过: {audio_path}")
+        return {"is_romaji_only_skip": True, "reason": "no_lyrics_or_not_japanese"}
+
     if not force_reprocess:
         existing = safe_check_and_process_existing_lyrics(
-            audio_path, local_model_dir, translation_mode,
-            llm_api_config, whisper_model_size=whisper_model_size,
+            audio_path,
+            local_model_dir,
+            translation_mode,
+            llm_api_config,
+            whisper_model_size=whisper_model_size,
         )
         if existing:
             return existing
     else:
-        logger.info("force_reprocess=True, skipping existing lyrics check")
+        logger.info("force_reprocess=True，跳过已有歌词检查，强制重新识别")
 
-    # ---- Manual instrumental flag ----
+    # ---- 手动纯音乐标记 ----
     if manual_is_instrumental is True:
-        logger.info("Manually marked as instrumental, skipping detection and transcription")
-        audio_output_dir = os.path.join(os.path.dirname(audio_path), "audio_with_lyrics")
+        logger.info("手动标记为纯音乐，跳过语言检测和转录")
+        audio_output_dir = os.path.join(
+            os.path.dirname(audio_path), "audio_with_lyrics"
+        )
         os.makedirs(audio_output_dir, exist_ok=True)
         base_name = os.path.basename(audio_path)
         name, ext = os.path.splitext(base_name)
         output_path = os.path.join(audio_output_dir, f"{name}{ext}")
         shutil.copy2(audio_path, output_path)
         embed_instrumental_tags(output_path)
-        logger.info(f"Instrumental file copied and tagged: {output_path}")
+        logger.info(f"纯音乐文件已复制并添加标签: {output_path}")
         return {
             "original_text": "",
             "translated_text": "",
@@ -2791,41 +2686,46 @@ def process_audio_file(
             "source": "instrumental",
         }
 
-    # ---- Manually specified language: skip detection ----
+    # ---- 手动指定语言：跳过语言检测 ----
     vocal_for_detect = None
     if manual_language:
-        logger.info(f"Manually specified language: {manual_language}, skipping auto-detection")
+        logger.info(f"手动指定语言: {manual_language}，跳过自动检测")
         detected_lang = manual_language
     else:
-        # ---- Demucs vocal separation for more accurate language detection ----
-        if DEMUCS_AVAILABLE and DEMUCS_CONFIG.get("enabled", True):
+        # ---- Demucs 人声分离后再检测语言（更精准） ----
+        if DEMUCS_CONFIG.get("enabled", True):
             vocal_for_detect = separate_vocals_with_demucs(audio_path)
 
         try:
             detected_lang = detect_language(
-                audio_path, whisper_model_size, device,
-                vad_model_path, vocal_audio_path=vocal_for_detect,
+                audio_path,
+                whisper_model_size,
+                device,
+                vad_model_path,
+                vocal_audio_path=vocal_for_detect,
                 manual_language=None,
             )
         finally:
-            # Do NOT delete vocal_for_detect here — it will be reused in transcription
+            # 不在此处删除 vocal_for_detect —— 转录步骤会复用
             pass
 
     if detected_lang == "nn":
-        logger.info("Detected instrumental, skipping all processing")
-        # Clean up Demucs temp vocal files if not needed
+        logger.info("检测到纯音乐文件，跳过所有处理步骤")
+        # 清理 Demucs 临时人声文件
         if vocal_for_detect and os.path.exists(vocal_for_detect):
             vocal_temp_dir = os.path.dirname(vocal_for_detect)
             if vocal_temp_dir.startswith(tempfile.gettempdir()):
                 shutil.rmtree(vocal_temp_dir, ignore_errors=True)
-        audio_output_dir = os.path.join(os.path.dirname(audio_path), "audio_with_lyrics")
+        audio_output_dir = os.path.join(
+            os.path.dirname(audio_path), "audio_with_lyrics"
+        )
         os.makedirs(audio_output_dir, exist_ok=True)
         base_name = os.path.basename(audio_path)
         name, ext = os.path.splitext(base_name)
         output_path = os.path.join(audio_output_dir, f"{name}{ext}")
         shutil.copy2(audio_path, output_path)
         embed_instrumental_tags(output_path)
-        logger.info(f"Instrumental file copied and tagged: {output_path}")
+        logger.info(f"纯音乐文件已复制并添加标签: {output_path}")
         return {
             "original_text": "",
             "translated_text": "",
@@ -2835,69 +2735,48 @@ def process_audio_file(
             "source": "instrumental",
         }
 
-    logger.info("No existing lyrics found, transcribing with Whisper...")
+    logger.info("没有检测到有效歌词，使用 Whisper 进行转录...")
     return transcribe_and_translate_with_lang(
-        audio_path, whisper_model_size, device, local_model_dir,
-        vad_model_path, translation_mode, llm_api_config, detected_lang,
+        audio_path,
+        whisper_model_size,
+        device,
+        local_model_dir,
+        vad_model_path,
+        translation_mode,
+        llm_api_config,
+        detected_lang,
         vocal_audio_path=vocal_for_detect,
     )
 
 
 def transcribe_and_translate_with_lang(
-    audio_path: str,
-    whisper_model_size: str = "medium",
-    device: Optional[str] = None,
-    local_model_dir: Optional[str] = None,
-    vad_model_path: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    detected_lang: Optional[str] = None,
-    vocal_audio_path: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Transcribe and translate with known language, using Demucs + VAD smart segmentation.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    whisper_model_size : str
-        Whisper model size.
-    device : str or None
-        Compute device.
-    local_model_dir : str or None
-        Translation model directory.
-    vad_model_path : str or None
-        VAD model path.
-    translation_mode : str
-        Translation mode.
-    llm_api_config : dict or None
-        LLM API config.
-    detected_lang : str or None
-        Pre-detected language code.
-    vocal_audio_path : str or None
-        Pre-separated vocal audio path (from Demucs) to reuse.
-
-    Returns
-    -------
-    dict or None
-        Result with segments, or None on error.
-    """
+    audio_path,
+    whisper_model_size="large-v3",
+    device=None,
+    local_model_dir=None,
+    vad_model_path=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    detected_lang=None,
+    vocal_audio_path=None,
+):
+    """转录并翻译（复用语言检测结果），集成 Demucs 两步走与 VAD 智能分段。
+    vocal_audio_path: 语言检测阶段已分离的人声文件路径，传入后可复用免重复分离。"""
     if device is None:
         device = get_device()
     start_time = time.time()
 
     try:
-        logger.info(f"Starting audio processing, device: {device}")
+        logger.info(f"开始处理音频，使用设备: {device}")
         if detected_lang:
-            logger.info(f"Using pre-detected language: {detected_lang}")
+            logger.info(f"使用已检测的语言: {detected_lang}")
         else:
             detected_lang = detect_language_multi_gpu(
-                audio_path, whisper_model_size, device, vad_model_path,
+                audio_path, whisper_model_size, device, vad_model_path
             )
 
         if detected_lang == "nn":
-            logger.info("Detected instrumental, skipping transcription and translation")
+            logger.info("检测到纯音乐文件，跳过转录和翻译")
             return {
                 "original_text": "",
                 "translated_text": "",
@@ -2908,17 +2787,17 @@ def transcribe_and_translate_with_lang(
                 "duration": time.time() - start_time,
             }
 
-        # ---- Demucs vocal separation ----
+        # ---- Demucs 人声分离 ----
         vocal_audio = audio_path
         if vocal_audio_path and os.path.exists(vocal_audio_path):
             vocal_audio = vocal_audio_path
-            logger.info("Reusing Demucs-separated vocals from language detection step")
-        elif DEMUCS_AVAILABLE and DEMUCS_CONFIG.get("enabled", True):
+            logger.info("复用语言检测阶段分离的 Demucs 人声")
+        elif DEMUCS_CONFIG.get("enabled", True):
             vocal_audio = separate_vocals_with_demucs(audio_path) or audio_path
         else:
-            logger.info("Demucs not enabled, using raw audio for recognition")
+            logger.info("Demucs 未启用，直接使用原始音频识别")
 
-        # Vocal normalization (Demucs output can be quiet)
+        # 人声归一化（解决 Demucs 输出偏弱导致 Whisper VAD 漏检）
         if vocal_audio != audio_path:
             try:
                 wav, sr = torchaudio.load(vocal_audio)
@@ -2927,24 +2806,27 @@ def transcribe_and_translate_with_lang(
                     gain = 0.9 / peak
                     torchaudio.save(vocal_audio, wav * gain, sr)
                     logger.info(
-                        f"Vocal normalization: peak {peak:.4f} → 0.9 (gain {gain:.1f}x)"
+                        f"人声归一化: 峰值 {peak:.4f} → 0.9（增益 {gain:.1f}x）"
                     )
                 else:
-                    logger.info(f"Vocal level normal (peak {peak:.3f}), skipping normalization")
+                    logger.info(f"人声电平正常（峰值 {peak:.3f}），跳过归一化")
             except Exception as e:
-                logger.debug(f"Vocal normalization skipped: {e}")
+                logger.debug(f"人声归一化跳过: {e}")
 
-        # ---- Whisper transcription ----
-        logger.info("Step 2: Whisper lyric recognition")
+        # ---- Whisper 转录 ----
+        logger.info("第二步：Whisper 歌词识别")
 
-        # Comprehensive Japanese detection (lyrics text / whisper lang / artist / title)
+        # 综合判别是否为日语（歌词文字 / whisper 语言 / 歌手 / 歌名等）
+        from mutagen import File as _FileForMeta
+
         _filename = os.path.basename(audio_path)
         _artist = None
         try:
-            _m = MutagenFile(audio_path)
+            _m = _FileForMeta(audio_path)
             if _m is not None and getattr(_m, "tags", None):
                 _raw = _m.tags.get("artist") or _m.tags.get("TPE1")
                 if _raw is not None:
+                    # ID3 frame -> .text; FLAC -> list of str
                     if hasattr(_raw, "text"):
                         _raw = _raw.text
                     if isinstance(_raw, (list, tuple)):
@@ -2966,27 +2848,44 @@ def transcribe_and_translate_with_lang(
 
         transcription = None
         _qinfo = None
-        if _use_groq and _is_jp:
-            logger.info("Japanese song and Groq Whisper enabled: dual-thread transcription (local+API)")
+        if _use_groq:
+            # Groq 启用：双线程并行（本地 GPU + Groq API），至多两线程。
+            # 覆盖所有语言（不再限定日语），融合纠错由 LLM 处理。
+            logger.info("Groq Whisper 启用：启动双线程转录（本地+API）")
             transcription, _qinfo = transcribe_dual_thread(
-                vocal_audio, whisper_model_size, device, vad_model_path, detected_lang,
-                whisper_api_config=_whisper_cfg, compare_quality=_compare_q,
+                vocal_audio,
+                whisper_model_size,
+                device,
+                vad_model_path,
+                detected_lang,
+                whisper_api_config=_whisper_cfg,
+                compare_quality=_compare_q,
+                dump_audio_path=audio_path,
+                llm_api_config=llm_api_config,
+                filename=_filename,
+                artist=_artist,
             )
             if _qinfo:
                 logger.info(
-                    "Dual-thread transcription quality: "
+                    "双线程转录质量对比: "
                     f"winner={_qinfo.get('winner')}, "
                     f"local_chars={_qinfo.get('local_chars')}, "
                     f"groq_chars={_qinfo.get('groq_chars')}, "
+                    f"local_quality={_qinfo.get('local_quality')}, "
+                    f"groq_quality={_qinfo.get('groq_quality')}, "
                     f"groq_error={_qinfo.get('groq_error')}"
                 )
         else:
-            logger.info(f"VAD smart-segmented transcription (local Whisper): {vocal_audio}")
+            logger.info(f"VAD 智能分段转录（本地 Whisper）: {vocal_audio}")
             transcription = transcribe_local_vad_guided(
-                vocal_audio, whisper_model_size, device, vad_model_path, detected_lang,
+                vocal_audio,
+                whisper_model_size,
+                device,
+                vad_model_path,
+                detected_lang,
             )
 
-        # Clean up Demucs temp files
+        # 清理 Demucs 临时文件
         if (
             vocal_audio != audio_path
             and DEMUCS_CONFIG.get("cleanup_temp", True)
@@ -2996,7 +2895,7 @@ def transcribe_and_translate_with_lang(
             if vocal_dir.startswith(tempfile.gettempdir()):
                 shutil.rmtree(vocal_dir, ignore_errors=True)
 
-        # ---- Translation ----
+        # ---- 翻译 ----
         if detected_lang != "zh":
             raw_segments = transcription["segments"]
             if translation_mode == "llm" and llm_api_config:
@@ -3004,14 +2903,14 @@ def transcribe_and_translate_with_lang(
                     (int(seg["start"] * 1000), seg["text"]) for seg in raw_segments
                 ]
                 result = translate_with_llm_api(
-                    lyrics_data, llm_api_config, audio_path, local_model_dir,
+                    lyrics_data, llm_api_config, audio_path, local_model_dir
                 )
             else:
                 result = translate_with_local_model_multi_gpu(
-                    transcription, detected_lang, local_model_dir, device,
+                    transcription, detected_lang, local_model_dir, device
                 )
 
-            # Japanese trilingual enhancement: insert romaji between JP and ZH
+            # 日语三语增强：在日文原文与中文译文之间插入罗马音
             if _is_jp and result and PROCESSING_CONFIG.get("enable_trilingual", True):
                 result = _apply_romaji_to_segments(
                     result, detected_lang, _filename, _artist
@@ -3035,7 +2934,7 @@ def transcribe_and_translate_with_lang(
                 "duration": time.time() - start_time,
             }
     except Exception as e:
-        logger.error(f"Processing error: {e}")
+        logger.error(f"处理出错: {e}")
         logger.error(traceback.format_exc())
         return None
     finally:
@@ -3044,48 +2943,22 @@ def transcribe_and_translate_with_lang(
 
 
 def transcribe_and_translate(
-    audio_path: str,
-    whisper_model_size: str = "medium",
-    device: Optional[str] = None,
-    local_model_dir: Optional[str] = None,
-    vad_model_path: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    llm_api_config: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Transcribe and translate (single-pass version, no Demucs/VAD segmentation).
-
-    This is a simpler alternative to the VAD-guided pipeline.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to audio file.
-    whisper_model_size : str
-        Whisper model size.
-    device : str or None
-        Compute device.
-    local_model_dir : str or None
-        Translation model directory.
-    vad_model_path : str or None
-        VAD model path.
-    translation_mode : str
-        Translation mode.
-    llm_api_config : dict or None
-        LLM API config.
-
-    Returns
-    -------
-    dict or None
-        Processing result.
-    """
+    audio_path,
+    whisper_model_size="large-v3",
+    device=None,
+    local_model_dir=None,
+    vad_model_path=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+):
+    """转录并翻译（整段一次转录版本，不经过 Demucs / VAD 分段）。"""
     if device is None:
         device = get_device()
     start_time = time.time()
     try:
-        logger.info(f"Starting audio processing, device: {device}")
+        logger.info(f"开始处理音频，使用设备: {device}")
         detected_lang = detect_language_multi_gpu(
-            audio_path, whisper_model_size, device, vad_model_path,
+            audio_path, whisper_model_size, device, vad_model_path
         )
         if detected_lang == "nn":
             return {
@@ -3115,7 +2988,7 @@ def transcribe_and_translate(
             "suppress_tokens": "",
             "initial_prompt": "歌詞",
         }
-        logger.info(f"Transcribing: {audio_path}")
+        logger.info(f"转录音频: {audio_path}")
         transcription = whisper_model.transcribe(audio_path, **whisper_options)
         del whisper_model
         cleanup_gpu()
@@ -3127,10 +3000,10 @@ def transcribe_and_translate(
                     for seg in transcription["segments"]
                 ]
                 return translate_with_llm_api(
-                    lyrics_data, llm_api_config, audio_path, local_model_dir,
+                    lyrics_data, llm_api_config, audio_path, local_model_dir
                 )
             return translate_with_local_model_multi_gpu(
-                transcription, detected_lang, local_model_dir, device,
+                transcription, detected_lang, local_model_dir, device
             )
         else:
             segments = [
@@ -3150,7 +3023,7 @@ def transcribe_and_translate(
                 "duration": time.time() - start_time,
             }
     except Exception as e:
-        logger.error(f"Processing error: {e}")
+        logger.error(f"处理出错: {e}")
         logger.error(traceback.format_exc())
         return None
     finally:
@@ -3158,22 +3031,19 @@ def transcribe_and_translate(
 
 
 # ============================================================================
-# LRC Generation / Saving
+# LRC 生成 / 保存
 # ============================================================================
 
 
-def format_time(seconds: float) -> str:
-    """Convert seconds to LRC timestamp (mm:ss.hundredths)."""
+def format_time(seconds):
+    """秒 → LRC 时间戳 (分:秒.百分秒)。"""
     minutes = int(seconds // 60)
     seconds = seconds % 60
     return f"{minutes:02d}:{seconds:06.3f}".replace(".", ":")
 
 
-def create_lrc_content(
-    segments: List[Dict[str, Any]], bilingual: bool = False, original_lang: str = "ja"
-) -> str:
-    """Generate LRC content from segments. Bilingual concatenates original+translation;
-    trilingual concatenates original+romaji+translation."""
+def create_lrc_content(segments, bilingual=False, original_lang="ja"):
+    """根据 segments 生成 LRC 内容（双语时原文+译文，三语时原文+罗马音+译文）。"""
     lrc_lines = []
     for segment in segments:
         start_time = format_time(segment["start"])
@@ -3186,20 +3056,17 @@ def create_lrc_content(
                 )
                 lrc_lines.append(f"[{start_time}]{trilingual_text}")
             else:
-                bilingual_text = f"{segment['original_text']}\n{segment['translated_text']}"
+                bilingual_text = (
+                    f"{segment['original_text']}\n{segment['translated_text']}"
+                )
                 lrc_lines.append(f"[{start_time}]{bilingual_text}")
         else:
             lrc_lines.append(f"[{start_time}]{segment['translated_text']}")
     return "\n".join(lrc_lines)
 
 
-def save_lrc_file(
-    audio_path: str,
-    segments: List[Dict[str, Any]],
-    bilingual: bool = False,
-    original_lang: str = "ja",
-) -> Optional[str]:
-    """Save LRC file to ``lrc_output`` directory beside the audio file."""
+def save_lrc_file(audio_path, segments, bilingual=False, original_lang="ja"):
+    """保存 LRC 文件到音频目录下的 lrc_output 文件夹。"""
     try:
         base_name = os.path.basename(audio_path)
         name, _ = os.path.splitext(base_name)
@@ -3207,40 +3074,44 @@ def save_lrc_file(
         os.makedirs(lrc_output_dir, exist_ok=True)
         lrc_output_path = os.path.join(lrc_output_dir, f"{name}.lrc")
         lrc_content = create_lrc_content(segments, bilingual, original_lang)
-        with open(lrc_output_path, "w", encoding="utf-8") as f:
-            f.write(lrc_content)
-        logger.info(f"LRC file saved to: {lrc_output_path}")
+        fd, temp_lrc = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".lrc", dir=lrc_output_dir
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(lrc_content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_lrc, lrc_output_path)
+        except Exception:
+            if os.path.exists(temp_lrc):
+                os.remove(temp_lrc)
+            raise
+        logger.info(f"LRC 文件已保存至（原子替换）: {lrc_output_path}")
         return lrc_output_path
     except Exception as e:
-        logger.error(f"Error saving LRC file: {e}")
+        logger.error(f"保存 LRC 文件时出错: {e}")
         logger.error(traceback.format_exc())
         return None
 
 
 # ============================================================================
-# Lyrics Tag Checking / Debug Output
+# 歌词标签检查 / 调试输出
 # ============================================================================
 
 
-def check_embedded_lyrics(audio_path: str) -> Tuple[bool, str, Dict[str, Any]]:
-    """
-    Check if an audio file has embedded lyrics.
-
-    Returns
-    -------
-    tuple
-        ``(has_lyrics: bool, lyrics_type: str, lyrics_info: dict)``
-    """
-    audio = MutagenFile(audio_path)
+def check_embedded_lyrics(audio_path):
+    """检查音频文件是否已嵌入歌词，返回 (是否有歌词, 类型, 详细信息)。"""
+    audio = File(audio_path)
     if audio is None:
-        return False, "Unrecognized audio file", {}
+        return False, "无法识别的音频文件", {}
 
     lyrics_info = {}
     if audio.tags and isinstance(audio.tags, ID3):
         sylt_frames = audio.tags.getall("SYLT")
         if sylt_frames:
             lyrics_info["SYLT"] = {
-                "type": "SYLT (synchronized lyrics)",
+                "type": "SYLT (同步歌词)",
                 "count": len(sylt_frames),
                 "content": sylt_frames[0].text if sylt_frames[0].text else None,
                 "description": getattr(sylt_frames[0], "desc", "N/A"),
@@ -3249,7 +3120,7 @@ def check_embedded_lyrics(audio_path: str) -> Tuple[bool, str, Dict[str, Any]]:
         uslt_frames = audio.tags.getall("USLT")
         if uslt_frames:
             lyrics_info["USLT"] = {
-                "type": "USLT (unsynchronized text lyrics)",
+                "type": "USLT (非同步文本歌词)",
                 "count": len(uslt_frames),
                 "content": (
                     uslt_frames[0].text if hasattr(uslt_frames[0], "text") else None
@@ -3261,7 +3132,7 @@ def check_embedded_lyrics(audio_path: str) -> Tuple[bool, str, Dict[str, Any]]:
             if hasattr(frame, "desc") and "lyric" in frame.desc.lower():
                 key = f"TXXX:{frame.desc}"
                 lyrics_info[key] = {
-                    "type": f"TXXX (custom lyric tag: {frame.desc})",
+                    "type": f"TXXX (自定义歌词标签: {frame.desc})",
                     "count": 1,
                     "content": getattr(frame, "text", None),
                     "description": frame.desc,
@@ -3269,13 +3140,19 @@ def check_embedded_lyrics(audio_path: str) -> Tuple[bool, str, Dict[str, Any]]:
                 }
     elif isinstance(audio, FLAC) and audio.tags:
         lyric_fields = [
-            "LYRICS", "lyrics", "LYRIC", "lyric",
-            "SYNCED LYRICS", "SYNCED_LYRICS", "slyrics", "SLYRICS",
+            "LYRICS",
+            "lyrics",
+            "LYRIC",
+            "lyric",
+            "SYNCED LYRICS",
+            "SYNCED_LYRICS",
+            "slyrics",
+            "SLYRICS",
         ]
         for field in lyric_fields:
             if field in audio.tags:
                 lyrics_info[field] = {
-                    "type": f"{field} (Vorbis comment)",
+                    "type": f"{field} (Vorbis注释)",
                     "count": len(audio.tags[field]),
                     "content": (
                         "\n".join(audio.tags[field]) if audio.tags[field] else None
@@ -3287,20 +3164,20 @@ def check_embedded_lyrics(audio_path: str) -> Tuple[bool, str, Dict[str, Any]]:
     has = len(lyrics_info) > 0
     if has:
         if len(lyrics_info) > 1:
-            lyric_type = "Multiple lyric tag types"
+            lyric_type = "多种歌词标签"
         else:
             lyric_type = next(iter(lyrics_info.values()))["type"]
     else:
-        lyric_type = "No lyrics"
+        lyric_type = "无歌词"
     return has, lyric_type, lyrics_info
 
 
-def print_sylt_details(sylt_data: List[Tuple[str, int]]) -> None:
-    """Print SYLT content (first 10 lines)."""
+def print_sylt_details(sylt_data):
+    """打印 SYLT 详细内容（前 10 行）。"""
     if not sylt_data:
-        print("No SYLT data")
+        print("无SYLT数据")
         return
-    print(f"Total {len(sylt_data)} synchronized lyric lines:")
+    print(f"共 {len(sylt_data)} 行同步歌词:")
     for i, (text, timestamp) in enumerate(sylt_data[:10]):
         minutes = timestamp // 60000
         seconds = (timestamp % 60000) // 1000
@@ -3308,54 +3185,59 @@ def print_sylt_details(sylt_data: List[Tuple[str, int]]) -> None:
         display_text = repr(text) if "\n" in text else text
         print(f"  [{minutes:02d}:{seconds:02d}.{milliseconds:03d}] {display_text}")
     if len(sylt_data) > 10:
-        print(f"  ... {len(sylt_data) - 10} more lines")
+        print(f"  ... 还有 {len(sylt_data) - 10} 行")
 
 
-def print_lyrics_details(lyrics_info: Dict[str, Any]) -> None:
-    """Print detailed info for all lyric tags found."""
+def print_lyrics_details(lyrics_info):
+    """打印所有歌词标签的详细信息。"""
     if not lyrics_info:
-        print("No lyric tags found")
+        print("未找到任何歌词标签")
         return
-    print(f"Found {len(lyrics_info)} lyric tag type(s):")
+    print(f"找到 {len(lyrics_info)} 种歌词标签:")
     print("=" * 50)
     for tag_key, info in lyrics_info.items():
-        print(f"Tag type: {info['type']}")
-        print(f"  Count: {info['count']}")
-        print(f"  Description: {info['description']}")
-        print(f"  Language: {info['language']}")
+        print(f"标签类型: {info['type']}")
+        print(f"  标签数量: {info['count']}")
+        print(f"  描述: {info['description']}")
+        print(f"  语言: {info['language']}")
         if info["content"]:
             if tag_key == "SYLT":
-                print("  Content preview:")
+                print("  内容预览:")
                 print_sylt_details(info["content"])
             else:
                 content = info["content"]
                 if isinstance(content, list):
                     content = "\n".join(content)
                 lines = content.split("\n") if content else []
-                print(f"  Content lines: {len(lines)}")
-                print("  Preview (first 5 lines):")
+                print(f"  内容行数: {len(lines)}")
+                print("  内容预览 (前5行):")
                 for i, line in enumerate(lines[:5]):
-                    if len(line) > 50:
-                        print(f"    {line[:50]}...")
-                    else:
+                    if line.startswith("[") and "]" in line:
                         print(f"    {line}")
+                    else:
+                        if len(line) > 50:
+                            print(f"    {line[:50]}...")
+                        else:
+                            print(f"    {line}")
                 if len(lines) > 5:
-                    print(f"    ... {len(lines) - 5} more lines")
+                    print(f"    ... 还有 {len(lines) - 5} 行")
         else:
-            print("  Content: None")
+            print("  内容: 无")
         print("-" * 30)
 
 
-def parse_lrc(lrc_path: str) -> List[Tuple[int, str]]:
-    """Parse a .lrc file and return sorted (timestamp_ms, text) pairs."""
+def parse_lrc(lrc_path):
+    """解析 LRC 文件，返回 (时间戳ms, 歌词) 列表。"""
+    pattern1 = _TIMESTAMP_PATTERN_DOT
+    pattern2 = _TIMESTAMP_PATTERN_COLON
     lyrics = []
     with open(lrc_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            m1 = _TIMESTAMP_PATTERN_DOT.match(line)
-            m2 = _TIMESTAMP_PATTERN_COLON.match(line)
+            m1 = pattern1.match(line)
+            m2 = pattern2.match(line)
             if m1:
                 mins, secs, ms, text = m1.groups()
                 ms_value = int(ms)
@@ -3378,56 +3260,52 @@ def parse_lrc(lrc_path: str) -> List[Tuple[int, str]]:
                 ):
                     lyrics.append((ts, text.strip()))
     sorted_lyrics = sorted(lyrics, key=lambda x: x[0])
-    print(f"Parse details: {len(sorted_lyrics)} valid lyric lines")
+    print(f"解析详情：共读取 {len(sorted_lyrics)} 行有效歌词")
     return sorted_lyrics
 
 
 # ============================================================================
-# Lyrics Embedding (MP3 / FLAC)
+# 歌词嵌入 (MP3 / FLAC)
 # ============================================================================
 
 
 def embed_sylt_and_uslt(
-    audio_path: str,
-    lrc_path: str,
-    output_dir: str,
-    is_bilingual: bool = False,
-    segments: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    """
-    Embed lyrics as SYLT + USLT into audio file, output to a given directory.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to source audio.
-    lrc_path : str
-        Path to LRC file (used if bilingual segments not provided).
-    output_dir : str
-        Output directory.
-    is_bilingual : bool
-        Whether the lyrics are bilingual.
-    segments : list of dict or None
-        Bilingual segment data (overrides LRC parsing).
-
-    Returns
-    -------
-    str
-        Path to the output file with embedded lyrics.
-    """
+    audio_path, lrc_path, output_dir, is_bilingual=False, segments=None
+):
+    """将歌词以 SYLT + USLT 形式嵌入音频，输出到 output_dir。"""
     if not os.path.exists(audio_path):
-        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+        raise FileNotFoundError(f"音频文件不存在: {audio_path}")
     if not os.path.exists(lrc_path):
-        raise FileNotFoundError(f"Lyric file not found: {lrc_path}")
+        raise FileNotFoundError(f"歌词文件不存在: {lrc_path}")
     os.makedirs(output_dir, exist_ok=True)
 
     base_name = os.path.basename(audio_path)
     name, ext = os.path.splitext(base_name)
     output_path = os.path.join(output_dir, f"{name}{ext}")
-    shutil.copy2(audio_path, output_path)
+    fd, temp_output = tempfile.mkstemp(prefix=f".{name}.", suffix=ext, dir=output_dir)
+    os.close(fd)
+    shutil.copy2(audio_path, temp_output)
 
+    try:
+        return _finalize_embedded_output(
+            temp_output,
+            output_path,
+            lrc_path,
+            is_bilingual,
+            segments,
+        )
+    except Exception:
+        if os.path.exists(temp_output):
+            os.remove(temp_output)
+        raise
+
+
+def _finalize_embedded_output(
+    temp_output, output_path, lrc_path, is_bilingual, segments
+):
+    """在临时文件上完成嵌入，再原子替换到目标路径。"""
     if is_bilingual and segments:
-        logger.info("Using bilingual segment data")
+        logger.info("使用双语 segments 数据")
         lyrics_data = []
         for segment in segments:
             ts = int(segment["start"] * 1000)
@@ -3443,32 +3321,43 @@ def embed_sylt_and_uslt(
                     )
                 else:
                     lyrics_data.append(
-                        (ts, f"{segment['original_text']}\n{segment['translated_text']}")
+                        (
+                            ts,
+                            f"{segment['original_text']}\n{segment['translated_text']}",
+                        )
                     )
             else:
                 lyrics_data.append((ts, segment["translated_text"]))
     else:
         lyrics_data = parse_lrc(lrc_path)
-        logger.info(f"Parsed lyrics from LRC: {len(lyrics_data)} lines")
+        logger.info(f"成功解析歌词，共 {len(lyrics_data)} 行")
         if len(lyrics_data) == 0:
-            logger.warning("No lyrics parsed, check LRC format")
+            logger.warning("未解析到任何歌词，检查 LRC 文件格式是否正确")
+            os.replace(temp_output, output_path)
             return output_path
 
-    if output_path.lower().endswith(".mp3"):
-        embed_sylt_and_uslt_mp3(output_path, lyrics_data, is_bilingual)
-    elif output_path.lower().endswith(".flac"):
-        embed_sylt_and_uslt_flac(output_path, lyrics_data, is_bilingual)
-    else:
-        raise ValueError(f"Unsupported format, only MP3/FLAC supported: {output_path}")
+    time_groups = {}
+    for ts, text in lyrics_data:
+        time_groups.setdefault(ts, []).append(text)
+    duplicates = {k: v for k, v in time_groups.items() if len(v) > 1}
+    logger.info(
+        f"歌词信息: 总行数 {len(lyrics_data)}, 时间点 {len(time_groups)}, 重复时间点 {len(duplicates)}"
+    )
 
-    logger.info(f"Lyric embedding complete: {output_path}")
+    if temp_output.lower().endswith(".mp3"):
+        embed_sylt_and_uslt_mp3(temp_output, lyrics_data, is_bilingual)
+    elif temp_output.lower().endswith(".flac"):
+        embed_sylt_and_uslt_flac(temp_output, lyrics_data, is_bilingual)
+    else:
+        raise ValueError("不支持的文件格式，仅支持MP3/FLAC")
+
+    os.replace(temp_output, output_path)
+    logger.info(f"歌词嵌入完成（原子替换）: {output_path}")
     return output_path
 
 
-def embed_sylt_and_uslt_mp3(
-    mp3_path: str, lyrics_data: List[Tuple[int, str]], is_bilingual: bool = False
-) -> None:
-    """Embed both SYLT and USLT into an MP3 file (with auto-repair)."""
+def embed_sylt_and_uslt_mp3(mp3_path, lyrics_data, is_bilingual=False):
+    """同时嵌入 SYLT 和 USLT 到 MP3（含自动修复文件头）。"""
     from mutagen.id3._util import ID3NoHeaderError
 
     repair_attempted = False
@@ -3478,21 +3367,21 @@ def embed_sylt_and_uslt_mp3(
             break
         except ID3NoHeaderError:
             if not repair_attempted:
-                logger.info(f"Detected MP3 header error, attempting repair: {mp3_path}")
+                logger.info(f"检测到 MP3 文件头错误，尝试修复: {mp3_path}")
                 ok, _, err = repair_mp3_file(mp3_path)
                 if ok:
                     repair_attempted = True
                     continue
-                logger.error(f"Repair failed: {err}")
+                logger.error(f"修复失败: {err}")
                 raise
-            logger.error("Already attempted repair, giving up")
+            logger.error("已尝试修复但问题仍然存在，放弃处理")
             raise
         except Exception as e:
-            logger.error(f"Unknown error reading MP3: {e}")
+            logger.error(f"读取 MP3 文件时发生未知错误: {e}")
             raise
 
-    # Group by timestamp
-    timestamp_groups: Dict[int, List[str]] = {}
+    # 按时间戳分组合并同一时刻的多行
+    timestamp_groups = {}
     for ts, text in lyrics_data:
         if text.strip():
             timestamp_groups.setdefault(ts, []).append(text.strip())
@@ -3502,7 +3391,7 @@ def embed_sylt_and_uslt_mp3(
         combined = "\n".join(timestamp_groups[ts])
         sylt_data.append((combined, ts))
 
-    # Fix non-strictly-increasing timestamps
+    # 修正非严格递增的时间戳
     for i in range(1, len(sylt_data)):
         if sylt_data[i][1] <= sylt_data[i - 1][1]:
             sylt_data[i] = (sylt_data[i][0], sylt_data[i - 1][1] + 100)
@@ -3531,16 +3420,14 @@ def embed_sylt_and_uslt_mp3(
     audio.add(sylt)
     audio.add(uslt)
     audio.save(v2_version=3)
-    logger.info("MP3 lyric embedding successful (SYLT + USLT)")
+    logger.info("MP3 歌词嵌入成功（同时嵌入 SYLT 和 USLT）")
 
 
-def embed_sylt_and_uslt_flac(
-    flac_path: str, lyrics_data: List[Tuple[int, str]], is_bilingual: bool = False
-) -> None:
-    """Embed both synchronized and unsynchronized lyrics into a FLAC file."""
+def embed_sylt_and_uslt_flac(flac_path, lyrics_data, is_bilingual=False):
+    """同时嵌入同步和非同步歌词到 FLAC。"""
     audio = FLAC(flac_path)
 
-    timestamp_groups: Dict[int, List[str]] = {}
+    timestamp_groups = {}
     for ts, text in lyrics_data:
         if text.strip():
             timestamp_groups.setdefault(ts, []).append(text.strip())
@@ -3562,19 +3449,19 @@ def embed_sylt_and_uslt_flac(
 
     if synced_lyrics:
         audio["SYNCED_LYRICS"] = "\n".join(synced_lyrics)
-        logger.info(f"Added synchronized lyrics to FLAC ({len(synced_lyrics)} lines)")
+        logger.info(f"已添加同步歌词到 FLAC ({len(synced_lyrics)} 行)")
     if unsynced_lyrics:
         audio["LYRICS"] = unsynced_lyrics
-        logger.info("Added unsynchronized lyrics to FLAC")
+        logger.info("已添加非同步歌词到 FLAC")
 
-    logger.info("Adding chapter navigation...")
+    logger.info("添加章节导航...")
     add_flac_chapters(audio, list(processed_lyrics.items()))
     audio.save()
-    logger.info("FLAC lyric embedding successful (synced + unsynced)")
+    logger.info("FLAC 歌词嵌入成功（同时嵌入同步和非同步歌词）")
 
 
-def add_flac_chapters(flac_audio: FLAC, lyrics: List[Tuple[int, str]]) -> None:
-    """Add chapter navigation to FLAC file."""
+def add_flac_chapters(flac_audio, lyrics):
+    """为 FLAC 添加章节导航。"""
     chapters = []
     sorted_lyrics = sorted(lyrics, key=lambda x: x[0])
     for i, (ts, text) in enumerate(sorted_lyrics):
@@ -3586,15 +3473,15 @@ def add_flac_chapters(flac_audio: FLAC, lyrics: List[Tuple[int, str]]) -> None:
         chapters.append({"title": text, "start_time": start_time, "end_time": end_time})
     if chapters:
         flac_audio["CHAPTERS"] = json.dumps(chapters, ensure_ascii=False)
-        logger.info(f"Added {len(chapters)} FLAC chapters")
+        logger.info(f"已添加 {len(chapters)} 个 FLAC 章节")
     else:
-        logger.info("No chapters added (no valid chapter data)")
+        logger.info("未添加章节，因为没有找到有效的章节数据")
 
 
-def add_chapter_navigation(audio: ID3, lyrics: List[Tuple[int, str]]) -> None:
-    """Add chapter navigation (CTOC) to an MP3 file."""
+def add_chapter_navigation(audio, lyrics):
+    """为 MP3 添加章节导航 (CTOC)。"""
     unique_lyrics = []
-    seen_timestamps: set = set()
+    seen_timestamps = set()
     for ts, text in lyrics:
         if ts not in seen_timestamps:
             unique_lyrics.append((ts, text))
@@ -3615,7 +3502,7 @@ def add_chapter_navigation(audio: ID3, lyrics: List[Tuple[int, str]]) -> None:
             chap.sub_frames["TIT2"] = TIT2(encoding=Encoding.UTF8, text=text)
             audio.add(chap)
         except Exception as e:
-            logger.info(f"Error creating chapter: {e}")
+            logger.info(f"创建章节时出错: {e}")
             continue
 
     if chapter_ids:
@@ -3627,26 +3514,15 @@ def add_chapter_navigation(audio: ID3, lyrics: List[Tuple[int, str]]) -> None:
                 description="Lyrics Chapters",
             )
             audio.add(ctoc)
-            logger.info(f"Added {len(chapter_ids)} chapters")
+            logger.info(f"已添加 {len(chapter_ids)} 个章节")
         except Exception as e:
-            logger.info(f"Error creating chapter table of contents: {e}")
+            logger.info(f"创建章节目录时出错: {e}")
     else:
-        logger.info("No chapters added (no valid chapter data)")
+        logger.info("未添加章节，因为没有找到有效的章节数据")
 
 
-def save_results(
-    audio_path: str, result: Dict[str, Any]
-) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Save processing results: LRC file and audio with embedded lyrics.
-
-    For instrumental files, just returns the output path.
-
-    Returns
-    -------
-    tuple
-        ``(lrc_path: str or None, audio_output_path: str or None)``
-    """
+def save_results(audio_path, result):
+    """保存处理结果：纯音乐直接返回输出路径，否则保存 LRC 并嵌入歌词。"""
     try:
         if result.get("language") == "nn" and result.get("source") == "instrumental":
             audio_output_dir = os.path.join(
@@ -3655,7 +3531,7 @@ def save_results(
             base_name = os.path.basename(audio_path)
             name, ext = os.path.splitext(base_name)
             output_path = os.path.join(audio_output_dir, f"{name}{ext}")
-            logger.info(f"Instrumental file exists at: {output_path}")
+            logger.info(f"纯音乐文件已存在于: {output_path}")
             return None, output_path
 
         audio_output_dir = os.path.join(
@@ -3673,60 +3549,48 @@ def save_results(
             original_lang=result.get("language", "unknown"),
         )
         if not lrc_path:
-            logger.error("Failed to save LRC file")
+            logger.error("保存 LRC 文件失败")
             return None, None
 
-        logger.info("Embedding lyrics into audio...")
+        logger.info("使用嵌入歌词方法嵌入歌词...")
         audio_output = embed_sylt_and_uslt(
             audio_path, lrc_path, audio_output_dir, is_bilingual, result["segments"]
         )
         if not audio_output or not os.path.exists(audio_output):
-            logger.error("Lyric embedding failed")
+            logger.error("嵌入歌词失败")
             return lrc_path, None
 
         has_lyrics, lyric_type, _ = check_embedded_lyrics(audio_output)
         if has_lyrics:
-            logger.info(f"Verification passed: embedded lyrics found! Type: {lyric_type}")
+            logger.info(f"验证成功: 找到内嵌歌词！类型：{lyric_type}")
         else:
-            logger.warning("Verification failed: no embedded lyrics found")
+            logger.warning("验证失败: 未找到内嵌歌词")
 
         return lrc_path, audio_output
     except Exception as e:
-        logger.error(f"Error saving results: {e}")
+        logger.error(f"保存结果时出错: {e}")
         logger.error(traceback.format_exc())
         return None, None
 
 
 # ============================================================================
-# Context-Aware Translation (whole song + line markers)
+# 上下文感知翻译 (整首合并翻译 + 行号标记)
 # ============================================================================
 
 
 def process_lyrics_with_translation_context(
-    lyrics_data: List[Tuple[int, str]],
-    audio_path: str,
-    local_model_dir: Optional[str] = None,
-) -> Dict[str, Any]:
-    """
-    Context-aware translation: translate whole song at once with line markers,
-    then split back to individual lines.
-
-    Parameters
-    ----------
-    lyrics_data : list of (int, str)
-        Timestamped lyrics.
-    audio_path : str
-        Path to audio file.
-    local_model_dir : str or None
-        Local translation model directory.
-
-    Returns
-    -------
-    dict
-        Segments result.
-    """
-    detected_lang = detect_language(audio_path, "medium")
-    logger.info(f"Detected lyric language: {detected_lang}")
+    lyrics_data,
+    audio_path,
+    local_model_dir=None,
+    translation_mode="line_by_line",
+    llm_api_config=None,
+    detected_lang=None,
+    whisper_model_size="large-v3",
+):
+    """上下文感知翻译：整首歌词合并一次性翻译，再按行号标记拆分回原文行。"""
+    if detected_lang is None:
+        detected_lang = detect_language(audio_path, whisper_model_size)
+    logger.info(f"检测到歌词语言: {detected_lang}")
 
     if detected_lang == "zh":
         segments = [
@@ -3745,7 +3609,7 @@ def process_lyrics_with_translation_context(
             "source": "existing_chinese",
         }
 
-    logger.info("Translating lyrics (context mode)...")
+    logger.info("正在翻译歌词（上下文模式）...")
     device = get_device()
     tokenizer, model, model_config = _load_translation_model_for_processing(
         local_model_dir, device
@@ -3753,6 +3617,7 @@ def process_lyrics_with_translation_context(
     _, tgt_lang = _configure_tokenizer_lang(tokenizer, model_config, detected_lang)
     forced_bos_id = _get_forced_bos_id(tokenizer, tgt_lang, model_config["is_nllb"])
 
+    # 为每行加唯一标记，便于翻译后按行号还原
     original_texts = [text for _, text in lyrics_data]
     marked_lines = [f"[LINE_{i:03d}]{text}" for i, text in enumerate(original_texts)]
     combined_text = "\n".join(marked_lines)
@@ -3779,11 +3644,11 @@ def process_lyrics_with_translation_context(
             translated_parts = [m[1].strip() for m in matches]
             if len(translated_parts) != len(original_texts):
                 logger.warning(
-                    f"Marked translation line count mismatch: {len(translated_parts)} vs {len(original_texts)}"
+                    f"标记翻译行数不匹配: {len(translated_parts)} vs {len(original_texts)}"
                 )
                 translated_parts = []
         else:
-            logger.warning("No markers found, trying line split...")
+            logger.warning("未找到标记，尝试按行拆分...")
             translated_parts = [
                 line.strip() for line in translated_combined.split("\n") if line.strip()
             ]
@@ -3792,8 +3657,8 @@ def process_lyrics_with_translation_context(
                     translated_combined, len(original_texts)
                 )
     except Exception as e:
-        logger.error(f"Combined translation failed: {e}")
-        logger.info("Falling back to line-by-line translation mode...")
+        logger.error(f"合并翻译失败: {e}")
+        logger.info("回退到逐行翻译模式...")
         translated_parts = []
 
     segments = []
@@ -3830,10 +3695,8 @@ def process_lyrics_with_translation_context(
     }
 
 
-def translate_single_line(
-    text: str, tokenizer: Any, model: nn.Module, tgt_lang: str, model_config: Dict[str, Any]
-) -> str:
-    """Single-line translation fallback for context mode."""
+def translate_single_line(text, tokenizer, model, tgt_lang, model_config):
+    """单行翻译（上下文模式的行级回退）。"""
     try:
         device = next(model.parameters()).device
         encoded = tokenizer(text, return_tensors="pt", padding=True).to(device)
@@ -3841,12 +3704,12 @@ def translate_single_line(
         generated = _generate_translation(model, encoded, forced_bos_id, num_beams=3)
         return tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
     except Exception as e:
-        logger.warning(f"Single-line translation failed: {text}, error: {e}")
+        logger.warning(f"单行翻译失败: {text}, 错误: {e}")
         return text
 
 
-def smart_split_text(translated_text: str, num_parts: int) -> List[str]:
-    """Smart-split translated text into the specified number of parts."""
+def smart_split_text(translated_text, num_parts):
+    """智能地将翻译文本拆分为指定数量的部分。"""
     if num_parts <= 1:
         return [translated_text]
     sentences = re.split(r"[。！？.!?]+", translated_text)
@@ -3872,67 +3735,41 @@ def smart_split_text(translated_text: str, num_parts: int) -> List[str]:
 
 
 # ============================================================================
-# Batch Processing Entry (mode 2)
+# 批量处理入口 (mode 2)
 # ============================================================================
 
 
 def process_files_and_folders(
-    input_paths: List[str],
-    whisper_model_size: str = "medium",
-    local_model_dir: Optional[str] = None,
-    translation_mode: str = "line_by_line",
-    vad_model_path: Optional[str] = None,
-    llm_api_config: Optional[Dict[str, Any]] = None,
-    cover_config: Optional[Dict[str, Any]] = None,
-    force_reprocess: bool = False,
-    manual_language: Optional[str] = None,
-    manual_is_instrumental: Optional[bool] = None,
-) -> Optional[List[Dict[str, Any]]]:
-    """
-    Process audio files in file/folder lists (mode 2 batch orchestrator).
-
-    Skips already-processed files and output directories. When
-    ``force_reprocess=True``, existing lyrics are ignored.
-
-    Parameters
-    ----------
-    input_paths : list of str
-        List of file or directory paths.
-    whisper_model_size : str
-        Whisper model size.
-    local_model_dir : str or None
-        Local translation model directory.
-    translation_mode : str
-        Translation mode.
-    vad_model_path : str or None
-        VAD model path.
-    llm_api_config : dict or None
-        LLM API configuration.
-    cover_config : dict or None
-        Cover art configuration.
-    force_reprocess : bool
-        Force re-recognition and translation.
-    manual_language : str or None
-        Manually specified language.
-    manual_is_instrumental : bool or None
-        Manually flag as instrumental.
-
-    Returns
-    -------
-    list of dict or None
-        List of per-file results.
-    """
-    audio_files: List[str] = []
+    input_paths,
+    whisper_model_size="large-v3",
+    local_model_dir=None,
+    translation_mode="line_by_line",
+    vad_model_path=None,
+    llm_api_config=None,
+    cover_config=None,
+    force_reprocess=False,
+    manual_language=None,
+    manual_is_instrumental=None,
+    romaji_only=False,
+):
+    """处理文件/文件夹列表中的音频文件（跳过已处理与输出目录）。
+    force_reprocess=True 时跳过已处理检查，强制重新识别+翻译。
+    romaji_only=True 时仅补罗马音，不转录/翻译，且不跳过已处理文件。"""
+    audio_files = []
 
     for path in input_paths:
         if os.path.isfile(path):
             if path.lower().endswith(SUPPORTED_AUDIO_EXTENSIONS):
-                if not force_reprocess and check_output_file_complete(path):
-                    logger.info(f"Skipping already-processed file: {path}")
+                if (
+                    not romaji_only
+                    and not force_reprocess
+                    and check_output_file_complete(path)
+                ):
+                    logger.info(f"跳过已处理文件: {path}")
                 else:
                     audio_files.append(path)
             else:
-                logger.warning(f"Skipping non-audio file: {path}")
+                logger.warning(f"跳过非音频文件: {path}")
         elif os.path.isdir(path):
             for root, dirs, files in os.walk(path):
                 if "audio_with_lyrics" in dirs:
@@ -3941,31 +3778,39 @@ def process_files_and_folders(
                 for file in files:
                     if file.lower().endswith(SUPPORTED_AUDIO_EXTENSIONS):
                         full_path = os.path.join(root, file)
-                        if not force_reprocess and check_output_file_complete(full_path):
-                            logger.info(f"Skipping already-processed file: {full_path}")
+                        if (
+                            not romaji_only
+                            and not force_reprocess
+                            and check_output_file_complete(full_path)
+                        ):
+                            logger.info(f"跳过已处理文件: {full_path}")
                         else:
                             audio_files.append(full_path)
         else:
-            logger.warning(f"Path does not exist: {path}")
+            logger.warning(f"路径不存在: {path}")
 
     if not audio_files:
-        logger.error("No audio files found to process")
-        return None
+        logger.error("未找到任何需要处理的音频文件")
+        return
 
-    logger.info(f"Found {len(audio_files)} audio file(s) to process")
-    logger.info("Checking and converting M4A files...")
-    audio_files = process_m4a_files(audio_files)
-    logger.info(f"After M4A processing, {len(audio_files)} audio file(s) remain")
+    logger.info(f"总共找到 {len(audio_files)} 个需要处理的音频文件")
+    if not romaji_only:
+        logger.info("检查并处理 M4A 文件转换...")
+        audio_files = process_m4a_files(audio_files)
+        logger.info(f"M4A 处理后，剩余 {len(audio_files)} 个音频文件")
 
+    # context 模式：临时替换逐行翻译为上下文翻译
     original_process_func = None
     if translation_mode == "context":
         original_process_func = globals()["process_lyrics_with_translation"]
-        globals()["process_lyrics_with_translation"] = process_lyrics_with_translation_context
+        globals()[
+            "process_lyrics_with_translation"
+        ] = process_lyrics_with_translation_context
 
     results = []
     try:
         for i, audio_file in enumerate(audio_files, 1):
-            logger.info(f"Processing file {i}/{len(audio_files)}: {audio_file}")
+            logger.info(f"开始处理第 {i}/{len(audio_files)} 个文件: {audio_file}")
             try:
                 result = process_audio_file(
                     audio_file,
@@ -3977,30 +3822,43 @@ def process_files_and_folders(
                     force_reprocess=force_reprocess,
                     manual_language=manual_language,
                     manual_is_instrumental=manual_is_instrumental,
+                    romaji_only=romaji_only,
                 )
                 if result:
-                    lrc_path, audio_out_path = save_results(audio_file, result)
+                    if result.get("is_romaji_only_skip"):
+                        logger.info(f"跳过（无歌词或非日语）: {audio_file}")
+                        results.append(
+                            {
+                                "file": audio_file,
+                                "lrc_path": None,
+                                "audio_path": None,
+                                "success": True,
+                                "skipped": True,
+                            }
+                        )
+                        continue
+                    lrc_path, audio_path = save_results(audio_file, result)
                     if (
-                        audio_out_path
+                        audio_path
                         and cover_config
                         and cover_config.get("enabled", True)
                     ):
                         cover_image_path = find_cover_image(audio_file, cover_config)
                         if cover_image_path:
-                            set_audio_cover(audio_out_path, cover_image_path, cover_config)
+                            set_audio_cover(audio_path, cover_image_path, cover_config)
                         else:
-                            logger.info("No cover image found, skipping cover embedding")
+                            logger.info("未找到封面图片，跳过封面设置")
                     results.append(
                         {
                             "file": audio_file,
                             "lrc_path": lrc_path,
-                            "audio_path": audio_out_path,
+                            "audio_path": audio_path,
                             "success": True,
                         }
                     )
-                    logger.info(f"File processing complete: {audio_file}")
+                    logger.info(f"文件处理完成: {audio_file}")
                 else:
-                    logger.error(f"File processing failed: {audio_file}")
+                    logger.error(f"文件处理失败: {audio_file}")
                     results.append(
                         {
                             "file": audio_file,
@@ -4010,7 +3868,7 @@ def process_files_and_folders(
                         }
                     )
             except Exception as e:
-                logger.error(f"Error processing {audio_file}: {e}")
+                logger.error(f"处理文件 {audio_file} 时出错: {e}")
                 logger.error(traceback.format_exc())
                 results.append(
                     {
@@ -4027,30 +3885,28 @@ def process_files_and_folders(
     successful = sum(1 for r in results if r["success"])
     failed = len(results) - successful
     logger.info("=" * 60)
-    logger.info("Processing summary:")
-    logger.info(f"  Total files: {len(results)}")
-    logger.info(f"  Successful:  {successful}")
-    logger.info(f"  Failed:      {failed}")
+    logger.info("处理完成总结:")
+    logger.info(f"  总文件数: {len(results)}")
+    logger.info(f"  成功处理: {successful}")
+    logger.info(f"  处理失败: {failed}")
     logger.info("=" * 60)
     if failed > 0:
-        logger.info("Failed files:")
-        for r in results:
-            if not r["success"]:
-                logger.info(f"  - {r['file']}")
+        logger.info("失败的文件:")
+        for result in results:
+            if not result["success"]:
+                logger.info(f"  - {result['file']}")
     return results
 
 
 # ============================================================================
-# VAD Vocal Extraction
+# VAD 人声提取
 # ============================================================================
 
 
-def extract_vocal_with_webrtcvad(
-    audio_path: str, output_path: Optional[str] = None
-) -> Any:
-    """Extract vocals using webrtcvad (pure CPU local fallback)."""
+def extract_vocal_with_webrtcvad(audio_path, output_path=None):
+    """使用 webrtcvad 提取人声（纯 CPU 本地回退方案）。"""
     try:
-        logger.info("Extracting vocals with webrtcvad...")
+        logger.info("正在使用 webrtcvad 提取人声...")
         waveform, sample_rate = torchaudio.load(audio_path)
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
@@ -4079,46 +3935,41 @@ def extract_vocal_with_webrtcvad(
             torchaudio.save(
                 output_path, torch.from_numpy(vocal_audio_float), sample_rate
             )
-            logger.info(f"Vocal extraction complete, saved to: {output_path}")
+            logger.info(f"人声提取完成，已保存至: {output_path}")
             return output_path
         return vocal_audio.astype(np.float32) / 32767.0
     except Exception as e:
-        logger.warning(f"webrtcvad processing failed: {e}, using raw audio")
+        logger.warning(f"webrtcvad 处理失败: {e}，将使用原始音频")
         return audio_path
 
 
-def extract_vocal_with_vad(
-    audio_path: str,
-    output_path: Optional[str] = None,
-    vad_model_path: Optional[str] = None,
-) -> Any:
-    """Extract vocals with VAD: prefers pyannote, falls back to webrtcvad."""
+def extract_vocal_with_vad(audio_path, output_path=None, vad_model_path=None):
+    """VAD 提取人声：优先 pyannote，失败回退 webrtcvad。"""
     try:
-        logger.info("Loading VAD model...")
-        os.environ.setdefault("HF_ENDPOINT", VAD_MODEL_CONFIG["hf_mirror"])
+        logger.info("正在加载 VAD 模型...")
+        os.environ["HF_ENDPOINT"] = VAD_MODEL_CONFIG["hf_mirror"]
         model_dir = vad_model_path or VAD_MODEL_CONFIG["local_path"]
         model_name = VAD_MODEL_CONFIG["model_name"]
         vad_pipeline = None
 
-        if model_dir:
-            local_bin = os.path.join(model_dir, "pytorch_model.bin")
-            if os.path.isfile(local_bin):
-                try:
-                    from pyannote.audio import Model
+        local_bin = os.path.join(model_dir, "pytorch_model.bin")
+        if os.path.isfile(local_bin):
+            try:
+                from pyannote.audio import Model
 
-                    vad_model = Model.from_pretrained(local_bin, strict=False)
-                    vad_pipeline = VoiceActivityDetection(segmentation=vad_model)
-                    vad_pipeline.instantiate(
-                        {
-                            "onset": 0.5,
-                            "offset": 0.5,
-                            "min_duration_on": 0.0,
-                            "min_duration_off": 0.0,
-                        }
-                    )
-                    logger.info("Local VAD model loaded successfully")
-                except Exception as local_e:
-                    logger.warning(f"Local VAD load failed: {local_e}")
+                vad_model = Model.from_pretrained(local_bin, strict=False)
+                vad_pipeline = VoiceActivityDetection(segmentation=vad_model)
+                vad_pipeline.instantiate(
+                    {
+                        "onset": 0.5,
+                        "offset": 0.5,
+                        "min_duration_on": 0.0,
+                        "min_duration_off": 0.0,
+                    }
+                )
+                logger.info("本地 VAD 模型加载成功")
+            except Exception as local_e:
+                logger.warning(f"本地 VAD 加载失败: {local_e}")
 
         if vad_pipeline is None:
             try:
@@ -4127,15 +3978,15 @@ def extract_vocal_with_vad(
                 vad_pipeline = Pipeline.from_pretrained(
                     model_name, use_auth_token=False
                 )
-                logger.info("Online VAD model loaded successfully")
+                logger.info("在线 VAD 模型加载成功")
             except Exception as online_e:
-                logger.warning(f"Online VAD load failed: {online_e}")
+                logger.warning(f"在线 VAD 加载失败: {online_e}")
 
         if vad_pipeline is None:
-            logger.warning("pyannote VAD unavailable, falling back to webrtcvad")
+            logger.warning("pyannote VAD 不可用，回退到 webrtcvad")
             return extract_vocal_with_webrtcvad(audio_path, output_path)
 
-        logger.info("Analyzing voice activity in audio...")
+        logger.info("正在分析音频中的语音活动...")
         vad_result = vad_pipeline(audio_path)
         waveform, sample_rate = torchaudio.load(audio_path)
         vocal_audio = torch.zeros_like(waveform)
@@ -4148,37 +3999,21 @@ def extract_vocal_with_vad(
 
         if output_path:
             torchaudio.save(output_path, vocal_audio, sample_rate)
-            logger.info(f"Vocal extraction complete, saved to: {output_path}")
+            logger.info(f"人声提取完成，已保存至: {output_path}")
             return output_path
         return vocal_audio.numpy()
     except Exception as e:
-        logger.warning(f"VAD processing failed: {e}, falling back to webrtcvad")
+        logger.warning(f"VAD 处理失败: {e}，回退 webrtcvad")
         return extract_vocal_with_webrtcvad(audio_path, output_path)
 
 
 # ============================================================================
-# Cover Art Processing
+# 封面处理
 # ============================================================================
 
 
-def find_cover_image(
-    audio_path: str, cover_config: Dict[str, Any]
-) -> Optional[str]:
-    """
-    Find a cover image matching the audio file name or generic names.
-
-    Parameters
-    ----------
-    audio_path : str
-        Path to the audio file.
-    cover_config : dict
-        Cover art configuration.
-
-    Returns
-    -------
-    str or None
-        Path to the cover image, or None if not found.
-    """
+def find_cover_image(audio_path, cover_config):
+    """查找同目录同名的封面图片（含通用封面名）。"""
     if not cover_config.get("enabled", True):
         return None
     try:
@@ -4190,61 +4025,77 @@ def find_cover_image(
         for img_ext in formats:
             cover_path = os.path.join(audio_dir, base_name + img_ext)
             if os.path.exists(cover_path):
-                logger.info(f"Found cover image: {cover_path}")
+                logger.info(f"找到封面图片: {cover_path}")
                 return cover_path
         for name in ["cover", "folder", "front", "album"]:
             for img_ext in formats:
                 cover_path = os.path.join(audio_dir, name + img_ext)
                 if os.path.exists(cover_path):
-                    logger.info(f"Found generic cover image: {cover_path}")
+                    logger.info(f"找到通用封面图片: {cover_path}")
                     return cover_path
-        logger.info("No cover image found")
+        logger.info("未找到封面图片")
         return None
     except Exception as e:
-        logger.warning(f"Error finding cover image: {e}")
+        logger.warning(f"查找封面图片时出错: {e}")
         return None
 
 
-def has_existing_cover(audio_path: str) -> bool:
-    """Check if an audio file already has cover art."""
+def has_existing_cover(audio_path):
+    """检查音频文件是否已有封面。"""
     try:
         if audio_path.lower().endswith(".flac"):
             audio = FLAC(audio_path)
             return len(audio.pictures) > 0
         elif audio_path.lower().endswith(".mp3"):
-            audio = MutagenFile(audio_path)
+            audio = File(audio_path)
             if audio.tags and isinstance(audio.tags, ID3):
                 return any(frame for frame in audio.tags if frame.FrameID == "APIC")
         return False
     except Exception as e:
-        logger.warning(f"Error checking existing cover: {e}")
+        logger.warning(f"检查现有封面时出错: {e}")
         return False
 
 
-def set_audio_cover(
-    audio_path: str, cover_path: str, cover_config: Dict[str, Any]
-) -> bool:
-    """Set cover art for an audio file (dispatches by format)."""
+def set_audio_cover(audio_path, cover_path, cover_config):
+    """为音频文件设置封面（按格式分发，原子替换）。"""
     try:
         if has_existing_cover(audio_path) and not cover_config.get(
             "replace_existing", False
         ):
-            logger.info("File already has cover art and replace is disabled, skipping")
+            logger.info("文件已有封面且配置为不替换，跳过封面设置")
             return True
-        logger.info(f"Setting cover art: {cover_path} -> {audio_path}")
-        if audio_path.lower().endswith(".flac"):
-            return set_flac_cover(audio_path, cover_path)
-        elif audio_path.lower().endswith(".mp3"):
-            return set_mp3_cover(audio_path, cover_path)
-        logger.warning(f"Cover art not supported for: {audio_path}")
-        return False
+        logger.info(f"正在设置封面: {cover_path} -> {audio_path}")
+        ext = os.path.splitext(audio_path)[1]
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".cover_", suffix=ext, dir=os.path.dirname(audio_path)
+        )
+        os.close(fd)
+        shutil.copy2(audio_path, temp_path)
+        try:
+            if temp_path.lower().endswith(".flac"):
+                ok = set_flac_cover(temp_path, cover_path)
+            elif temp_path.lower().endswith(".mp3"):
+                ok = set_mp3_cover(temp_path, cover_path)
+            else:
+                logger.warning(f"不支持为 {audio_path} 设置封面")
+                os.remove(temp_path)
+                return False
+            if ok:
+                os.replace(temp_path, audio_path)
+            else:
+                os.remove(temp_path)
+            return ok
+        except Exception:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
     except Exception as e:
-        logger.error(f"Error setting cover art: {e}")
+        logger.error(f"设置封面时出错: {e}")
         return False
 
 
-def set_flac_cover(flac_path: str, cover_path: str) -> bool:
-    """Set cover art for a FLAC file."""
+def set_flac_cover(flac_path, cover_path):
+    """为 FLAC 文件设置封面。"""
     try:
         audio = FLAC(flac_path)
         audio.clear_pictures()
@@ -4260,20 +4111,20 @@ def set_flac_cover(flac_path: str, cover_path: str) -> bool:
             with Image.open(cover_path) as img:
                 picture.width, picture.height = img.size
         except ImportError:
-            logger.warning("PIL not installed, cannot get image dimensions")
+            logger.warning("未安装 PIL，无法获取图片尺寸")
         audio.add_picture(picture)
         audio.save()
-        logger.info("FLAC cover art set successfully")
+        logger.info("FLAC 封面设置成功")
         return True
     except Exception as e:
-        logger.error(f"FLAC cover art setting failed: {e}")
+        logger.error(f"FLAC 封面设置失败: {e}")
         return False
 
 
-def set_mp3_cover(mp3_path: str, cover_path: str) -> bool:
-    """Set cover art (APIC) for an MP3 file."""
+def set_mp3_cover(mp3_path, cover_path):
+    """为 MP3 文件设置封面 (APIC)。"""
     try:
-        audio = MutagenFile(mp3_path)
+        audio = File(mp3_path)
         if audio.tags is None:
             audio.add_tags()
         with open(cover_path, "rb") as f:
@@ -4288,102 +4139,110 @@ def set_mp3_cover(mp3_path: str, cover_path: str) -> bool:
             )
         )
         audio.save()
-        logger.info("MP3 cover art set successfully")
+        logger.info("MP3 封面设置成功")
         return True
     except Exception as e:
-        logger.error(f"MP3 cover art setting failed: {e}")
+        logger.error(f"MP3 封面设置失败: {e}")
         return False
 
 
-# ============================================================================
-# Instrumental Tag Embedding
-# ============================================================================
-
-
-def embed_instrumental_tags(audio_path: str) -> None:
-    """Embed special instrumental tags to prevent re-processing."""
+def embed_instrumental_tags(audio_path):
+    """为纯音乐文件嵌入特殊标签，避免重复处理（原子替换）。"""
     try:
-        audio = MutagenFile(audio_path)
-        if audio is None:
-            return
-        instrumental_text = "纯音乐 (Instrumental)"
-        if audio.tags and isinstance(audio.tags, ID3):
-            uslt = USLT(
-                encoding=Encoding.UTF8,
-                lang="eng",
-                desc="Instrumental Track",
-                text=instrumental_text,
-            )
-            sylt = SYLT(
-                encoding=Encoding.UTF8,
-                format=2,
-                type=1,
-                desc="Instrumental Track",
-                lang="eng",
-                text=[(instrumental_text, 0)],
-            )
-            audio.tags.delall("USLT")
-            audio.tags.delall("SYLT")
-            audio.tags.add(uslt)
-            audio.tags.add(sylt)
-            audio.save()
-        elif isinstance(audio, FLAC) and audio.tags:
-            audio["LYRICS"] = instrumental_text
-            audio["SYNCED_LYRICS"] = f"[00:00.000]{instrumental_text}"
-            audio.save()
-        logger.info(f"Instrumental tags embedded: {audio_path}")
+        ext = os.path.splitext(audio_path)[1]
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".inst_", suffix=ext, dir=os.path.dirname(audio_path)
+        )
+        os.close(fd)
+        shutil.copy2(audio_path, temp_path)
+        try:
+            audio = File(temp_path)
+            if audio is None:
+                os.remove(temp_path)
+                return
+            instrumental_text = "纯音乐 (Instrumental)"
+            if audio.tags and isinstance(audio.tags, ID3):
+                uslt = USLT(
+                    encoding=Encoding.UTF8,
+                    lang="eng",
+                    desc="Instrumental Track",
+                    text=instrumental_text,
+                )
+                sylt = SYLT(
+                    encoding=Encoding.UTF8,
+                    format=2,
+                    type=1,
+                    desc="Instrumental Track",
+                    lang="eng",
+                    text=[(instrumental_text, 0)],
+                )
+                audio.tags.delall("USLT")
+                audio.tags.delall("SYLT")
+                audio.tags.add(uslt)
+                audio.tags.add(sylt)
+                audio.save()
+            elif isinstance(audio, FLAC) and audio.tags:
+                audio["LYRICS"] = instrumental_text
+                audio["SYNCED_LYRICS"] = f"[00:00.000]{instrumental_text}"
+                audio.save()
+            os.replace(temp_path, audio_path)
+        except Exception:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+        logger.info(f"已为纯音乐文件添加特殊标签（原子替换）: {audio_path}")
     except Exception as e:
-        logger.warning(f"Error embedding instrumental tags: {e}")
+        logger.warning(f"为纯音乐文件添加标签时出错: {e}")
 
 
 # ============================================================================
-# Mode 1/3/4: Video/Audio Utilities
+# mode 1/3/4: 视频/音频工具
 # ============================================================================
 
 
-def mp4_to_mp3(work_dir: str, filename: str) -> None:
-    """Convert MP4 video to MP3 audio via ffmpeg (mode 1)."""
-    command = f'ffmpeg -i "{filename}.mp4" -vn -c:a libmp3lame "{filename}.mp3"'
+def mp4_to_mp3(diction, file):
+    """ffmpeg 将 mp4 转 mp3（mode 1）。"""
+    command = f'ffmpeg -i "{file}.mp4" -vn -c:a libmp3lame "{file}.mp3"'
     proc = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work_dir
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=diction
     )
     stdout, stderr = proc.communicate()
-    logger.info(f"Return code: {proc.returncode}")
+    print("Return code:", proc.returncode)
     if stderr:
-        logger.info(f"Error: {stderr.decode('utf-8')}")
+        print("Error:", stderr.decode("utf-8"))
 
 
-def verify_file(work_dir: str, filename: str, fmt: str) -> None:
-    """Verify audio file integrity via ffmpeg (mode 3)."""
-    command = f"ffmpeg -v error -i {filename}.{fmt} -f null - /d && ffmpeg -v error -crc -err_detect explode -i {filename}.{fmt} -f null -"
+def verify_file(diction, file, format):
+    """ffmpeg 校验音频文件完整性（mode 3）。"""
+    command = f"ffmpeg -v error -i {file}.{format} -f null - /d && ffmpeg -v error -crc -err_detect explode -i {file}.{format} -f null -"
     proc = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work_dir
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=diction
     )
     stdout, stderr = proc.communicate()
-    logger.info(f"Return code: {proc.returncode}")
+    print("Return code:", proc.returncode)
     if stderr:
-        logger.info(f"Error: {stderr.decode('utf-8')}")
+        print("Error:", stderr.decode("utf-8"))
 
 
-def add_sound_and_view(work_dir: str, filename: str) -> None:
-    """Merge MP3 audio with MP4 video (mode 4)."""
-    command = f"ffmpeg -i {filename}.mp3 -i {filename}.mp4 -c:v copy -c:a copy {filename}（1）.mp4"
+def add_sound_and_view(diction, file):
+    """合并 mp3 音轨与 mp4 画面（mode 4）。"""
+    command = f"ffmpeg -i {file}.mp3 -i {file}.mp4 -c:v copy -c:a copy {file}（1）.mp4"
     proc = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work_dir
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=diction
     )
     stdout, stderr = proc.communicate()
-    logger.info(f"Return code: {proc.returncode}")
+    print("Return code:", proc.returncode)
     if stderr:
-        logger.info(f"Error: {stderr.decode('utf-8')}")
+        print("Error:", stderr.decode("utf-8"))
 
 
 # ============================================================================
-# Mode 5: Directory Comparison / Non-ASCII Diagnostics
+# mode 5: 目录比较 / 非ASCII诊断
 # ============================================================================
 
 
-def analyze_filename(filename: str) -> List[Dict[str, str]]:
-    """Analyze non-ASCII character issues in a filename."""
+def analyze_filename(filename):
+    """分析文件名中的非 ASCII 字符问题。"""
     issues = []
     for char in filename:
         if ord(char) > 127:
@@ -4398,10 +4257,8 @@ def analyze_filename(filename: str) -> List[Dict[str, str]]:
     return issues
 
 
-def compare_directories(
-    dir1: str, dir2: str
-) -> Tuple[List[Dict[str, Any]], int]:
-    """Compare filenames between two directories (case-insensitive) and analyze missing files."""
+def compare_directories(dir1, dir2):
+    """比较两个目录的文件名（大小写不敏感）并分析缺失文件。"""
     files_dir1 = [f for f in os.listdir(dir1) if os.path.isfile(os.path.join(dir1, f))]
     files_dir2 = [f for f in os.listdir(dir2) if os.path.isfile(os.path.join(dir2, f))]
     lower_map1 = {f.lower(): f for f in files_dir1}
@@ -4424,65 +4281,65 @@ def compare_directories(
     return detailed_missing, len(missing_files)
 
 
-def compare_directories_and_analyze(dir1: str, dir2: str) -> None:
-    """Compare two directories and print non-ASCII character diagnostic report (mode 5)."""
+def compare_directories_and_analyze(dir1, dir2):
+    """比较两目录并打印非 ASCII 字符诊断报告（mode 5）。"""
     missing_files, count = compare_directories(dir1, dir2)
-    print(f"Missing file count: {count}")
+    print(f"缺失文件数量: {count}")
     if count > 0:
         print("=" * 50)
-        print("Detailed Analysis Report:")
+        print("详细分析报告:")
         print("=" * 50)
         for file_info in missing_files:
             filename = file_info["filename"]
             issues = file_info["issues"]
             exists_variant = file_info["exists_in_dir2"]
-            status = "Possible case variant exists" if exists_variant else "Completely missing"
-            print(f"\nFilename: {filename} {status}")
+            status = "可能存在大小写变体" if exists_variant else "完全不存在"
+            print(f"\n文件名: {filename} {status}")
             if issues:
-                print(f"  - Contains {len(issues)} non-ASCII character(s):")
+                print(f"  - 包含 {len(issues)} 个非ASCII字符:")
                 for issue in issues:
-                    print(f"    - Char: '{issue['char']}'")
-                    print(f"      Hex: {issue['hex']}")
-                    print(f"      Unicode name: {issue['name']}")
-                    print(f"      Category: {issue['category']}")
+                    print(f"    - 字符: '{issue['char']}'")
+                    print(f"      十六进制: {issue['hex']}")
+                    print(f"      Unicode名称: {issue['name']}")
+                    print(f"      字符类别: {issue['category']}")
                     if issue["category"] in ["So", "Sm", "Sc"]:
-                        print("      -> Possible issue: special symbol may cause filesystem compatibility problems")
+                        print("      → 可能问题: 特殊符号可能导致文件系统兼容性问题")
                     elif issue["category"] in ["Mn", "Mc", "Me"]:
-                        print("      -> Possible issue: combining character may cause display or sorting problems")
+                        print("      → 可能问题: 组合字符可能导致显示或排序问题")
                     elif issue["category"] == "Zs":
-                        print("      -> Possible issue: non-standard whitespace may cause parsing problems")
+                        print("      → 可能问题: 非常规空格可能导致解析问题")
             else:
-                print("  - Filename contains only ASCII characters")
+                print("  - 文件名仅包含ASCII字符")
             if exists_variant:
                 actual_names = [
                     name
                     for name in os.listdir(dir2)
                     if name.lower() == filename.lower()
                 ]
-                print(f"  - Case variants exist in directory: {', '.join(actual_names)}")
+                print(f"  - 目录中存在大小写变体: {', '.join(actual_names)}")
             src_path = os.path.join(dir1, filename)
             if os.path.exists(src_path):
                 is_hidden = bool(os.stat(src_path).st_file_attributes & 2)
                 if is_hidden:
-                    print("  - File is marked as hidden in source directory")
+                    print("  - 文件在源目录中标记为隐藏")
             print("-" * 50)
 
     print("\n" + "=" * 50)
-    print("System encoding info:")
-    print(f"Filesystem encoding: {sys.getfilesystemencoding()}")
-    print(f"System default encoding: {sys.getdefaultencoding()}")
-    print(f"Locale: {locale.getlocale()}")
+    print("系统编码信息:")
+    print(f"文件系统编码: {sys.getfilesystemencoding()}")
+    print(f"系统默认编码: {sys.getdefaultencoding()}")
+    print(f"区域设置: {locale.getlocale()}")
     print("=" * 50)
 
 
 # ============================================================================
-# Mode 6: Music File Integrity Check
+# mode 6: 音乐文件完整性检测
 # ============================================================================
 
 
-def check_music_files_comprehensive(directory: str) -> None:
-    """Check embedded images and metadata completeness of music files (mode 6)."""
-    print("=== Comprehensive Music File Integrity Check ===")
+def check_music_files_comprehensive(directory):
+    """检测目录中音乐文件的嵌入图片与元数据完整性（mode 6）。"""
+    print("=== 综合检测音乐文件完整性 ===")
     audio_extensions = (".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wma", ".wav")
     files_without_images = []
     files_without_metadata = []
@@ -4493,7 +4350,7 @@ def check_music_files_comprehensive(directory: str) -> None:
                 continue
             file_path = os.path.join(root, file)
             try:
-                audio = MutagenFile(file_path)
+                audio = File(file_path)
                 if audio is None:
                     continue
 
@@ -4528,49 +4385,49 @@ def check_music_files_comprehensive(directory: str) -> None:
                 if not (has_title and has_artist and has_album):
                     missing_items = []
                     if not has_title:
-                        missing_items.append("Title")
+                        missing_items.append("歌名")
                     if not has_artist:
-                        missing_items.append("Artist")
+                        missing_items.append("歌手")
                     if not has_album:
-                        missing_items.append("Album")
+                        missing_items.append("专辑")
                     files_without_metadata.append(
                         {"path": file_path, "missing": missing_items}
                     )
             except Exception as e:
-                print(f"Error processing {file_path}: {e}")
+                print(f"处理文件 {file_path} 时出错: {e}")
 
-    print("=== Embedded Image Check Results ===")
+    print("=== 嵌入图片检测结果 ===")
     if files_without_images:
-        print(f"Found {len(files_without_images)} file(s) without embedded images:")
+        print(f"找到 {len(files_without_images)} 个没有嵌入图片的音乐文件:")
         for file_path in files_without_images:
             print(f"  - {file_path}")
     else:
-        print("All music files contain embedded images")
+        print("所有音乐文件都包含嵌入图片")
 
-    print("\n=== Metadata Check Results ===")
+    print("\n=== 元数据检测结果 ===")
     if files_without_metadata:
-        print(f"Found {len(files_without_metadata)} file(s) missing metadata:")
+        print(f"找到 {len(files_without_metadata)} 个缺少元数据的音乐文件:")
         for item in files_without_metadata:
-            missing_str = ", ".join(item["missing"])
-            print(f"  - {item['path']} (missing: {missing_str})")
+            missing_str = "、".join(item["missing"])
+            print(f"  - {item['path']} (缺少: {missing_str})")
     else:
-        print("All music files have complete metadata (Title, Artist, Album)")
+        print("所有音乐文件都包含完整的元数据（歌名、歌手、专辑）")
 
 
 # ============================================================================
-# Romaji Processing (mode 7)
+# 罗马音处理 (基于 1.py 逻辑)
 # ============================================================================
 
 
-def read_flac_lyrics(file_path: str) -> List[str]:
-    """Read FLAC lyrics field and split by lines."""
+def read_flac_lyrics(file_path):
+    """读取 FLAC 文件的 lyrics 字段并按行拆分。"""
     audio_file_lyrics = FLAC(file_path)["lyrics"]
     list_audio_file_lyrics = audio_file_lyrics[0].split("\n")
     return list_audio_file_lyrics
 
 
-def chek_japanese(text: str) -> Optional[re.Match]:
-    """Check if text contains Japanese characters (hiragana/katakana)."""
+def chek_japanese(text):
+    """检查文本是否包含日文字符。"""
     text_check = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
     return text_check.search(text)
 
@@ -4579,22 +4436,37 @@ _HIRAGANA_RE = re.compile(r"[\u3040-\u309f]")
 _KATAKANA_RE = re.compile(r"[\u30a0-\u30ff\u31f0-\u31ff]")
 _KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]")
+_LATIN_RE = re.compile(r"[a-zA-Z]")
 
 
-def count_kana(text: str) -> int:
-    """Count Japanese kana characters (hiragana + katakana)."""
+def _looks_like_romaji(text):
+    """判断一行文本是否为罗马音：以拉丁字母为主，且不含 CJK 文字。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _KANA_RE.search(t) or _KANJI_RE.search(t):
+        return False
+    latin = len(_LATIN_RE.findall(t))
+    if latin == 0:
+        return False
+    # 拉丁字母占比需占优（排除纯英文翻译行误判——但英文翻译本就是罗马音语系，保留即可）
+    return latin >= max(2, len(t) * 0.3)
+
+
+def count_kana(text):
+    """统计日文假名（平假名+片假名）字符数。"""
     return len(_KANA_RE.findall(text or ""))
 
 
-def detect_japanese_from_text(text: str) -> float:
-    """Comprehensive detection of Japanese lyrics from text, returns confidence 0.0-1.0.
+def detect_japanese_from_text(text):
+    """综合判别一段歌词是否为日语，返回置信度 0.0-1.0。
 
-    Signals (weighted, combined):
-      1. Hiragana count (strong signal)
-      2. Katakana presence (unique to Japanese)
-      3. Kana ratio over text length
-      4. Japanese particles (は/を/が/に/で/と/も/へ/の/から ...)
-    Kanji-only text is treated as Chinese (score 0), avoiding misdetection.
+    规则（可综合叠加，优先级由权重体现）：
+      1. 假名占比/数量 —— 平假名出现是日语强信号
+      2. 片假名 + 汉字 并存且假名比例适中 —— 日语典型形态
+      3. 日文助词（は/を/が/に/で/と/も/へ/の/から 等）
+      4. 常见日文歌词用语（君/心/僕/夢/愛/空/歌/夜 等）
+    单独汉字会被判定为中文而非日语，避免误判。
     """
     text = text or ""
     if not text.strip():
@@ -4606,22 +4478,26 @@ def detect_japanese_from_text(text: str) -> float:
     kanji = len(_KANJI_RE.findall(text))
     total = len(text)
 
+    # 1. 平假名数量（强信号）
     if hira >= 2:
         score += 0.45
         if hira >= 5:
             score += 0.15
-    # Katakana is Japanese-exclusive (foreign words/onomatopoeia); Chinese rarely uses it
+    # 2. 片假名（外来语/拟声，日语独有，中文几乎不用）
     if kata >= 1:
         score += 0.4
         if kata >= 3:
             score += 0.2
+    # 3. 假名占文本比例
     kana_ratio = (hira + kata) / total if total else 0
     if hira >= 2 and kana_ratio >= 0.2:
         score += 0.15
+    # 4. 日文助词
     particles = re.findall(r"は|を|が|に|で|と|も|へ|の|から|まで|より|だけ|しか", text)
     if len(particles) >= 2:
         score += 0.1
 
+    # 无假名但存在汉字 → 很可能是中文，压低日语分
     if hira == 0 and kata == 0 and kanji > 0:
         score = 0.0
 
@@ -4636,32 +4512,30 @@ _JAPANESE_HINTS_RE = re.compile(
 )
 
 
-def is_japanese_lyrics(
-    lyrics_data: Optional[List[Tuple[int, str]]] = None,
-    detected_lang: Optional[str] = None,
-    filename: Optional[str] = None,
-    artist: Optional[str] = None,
-) -> bool:
-    """Comprehensive detection of whether a song is Japanese.
+def is_japanese_lyrics(lyrics_data, detected_lang=None, filename=None, artist=None):
+    """综合判别歌曲是否为日语，返回布尔。
 
-    Signals (any hit -> Japanese):
-      1. detected_lang == 'ja'
-      2. Lyrics text score >= 0.6
-      3. Filename/artist contains Japanese kana
-      4. Japanese lyric hints + kana present
+    依据（任一命中即视为日语，可多信号综合）：
+      1. detected_lang == 'ja'（Whisper 或手动指定）
+      2. 歌词文本综合打分 >= 0.6（detect_japanese_from_text）
+      3. 文件名/歌手名含日文假名
+      4. 歌词含明显日文用语 hint 且同时有假名
     """
     if detected_lang == "ja":
         return True
 
+    # 歌词文本综合判别
     if lyrics_data:
         sample_texts = [txt for _, txt in lyrics_data[:30] if txt]
         if sample_texts:
             full = "\n".join(sample_texts)
             if detect_japanese_from_text(full) >= 0.6:
                 return True
+            # 日文歌词 hint + 假名
             if _KANA_RE.search(full) and len(_JAPANESE_HINTS_RE.findall(full)) >= 2:
                 return True
 
+    # 文件名 / 歌手名
     name_hint = " ".join(x or "" for x in (filename, artist))
     if name_hint and _KANA_RE.search(name_hint):
         return True
@@ -4669,28 +4543,28 @@ def is_japanese_lyrics(
     return False
 
 
-def add_romaji(list_audio_file_lyrics: list) -> list:
-    """Add romaji to Japanese lyrics; skips if already contains romaji."""
+def add_romaji(list_audio_file_lyrics) -> list:
+    """为日文歌词添加罗马音（自动跳过已含罗马音的文件）。"""
     pattern = r"\[\d{1,2}:\d{2}(?:\.\d{2,3})?\]|\[\d{1,2}:\d{2}:\d{2,3}\]"
     romaji = list_audio_file_lyrics[:]
 
     has_romaji = False
-    has_romaji_counter = 0
+    has_romaji_conter = 0
     for line in list_audio_file_lyrics:
         if line and not chek_japanese(line):
             latin_pattern = re.compile(r"[a-zA-Z\s]+")
             if latin_pattern.search(line) and not re.search(r"[\u4e00-\u9fff]", line):
-                has_romaji_counter += 1
-                if has_romaji_counter > 12:
+                has_romaji_conter += 1
+                if has_romaji_conter > 12:
                     has_romaji = True
                     break
                 continue
 
     if has_romaji:
-        logger.info("Lyrics already contain romaji, skipping")
+        logger.info("检测到歌词已包含罗马音，跳过重复处理")
         return list_audio_file_lyrics
 
-    romaji.append("\n【Romaji:】")
+    romaji.append("\n【罗马音：】")
     for i in list_audio_file_lyrics:
         match = re.search(pattern, i)
         if match:
@@ -4698,46 +4572,111 @@ def add_romaji(list_audio_file_lyrics: list) -> list:
         else:
             continue
         if chek_japanese(i):
-            lyric_part = i[len(timestamp):].strip()
+            lyric_part = i[len(timestamp) :].strip()
             if lyric_part:
                 romaji_line = f"{timestamp} {get_romaji(lyric_part)}"
                 romaji.append(romaji_line)
     return romaji
 
 
-def get_romaji(text: str) -> str:
-    """Convert Japanese text to romaji (pykakasi hepburn)."""
+def _strip_furigana(text):
+    """把歌词里的振假名/当て字注音预处理，交给 pykakasi 转罗马音。
+
+    歌词括号内注音分两类，处理方式不同：
+      1. 单字注音（普通读法）：小(ちい)、肩(かた) —— 剥离注音，保留汉字，
+         pykakasi 按汉字读音转，能保留与后接假名的词边界（ちいさな/かた）。
+      2. 整词注音（当て字/义训，注音≠默认读法）：永遠(とわ)、未来(あした)、
+         星海(せいかい)、青空(あおぞら) —— 用注音替换汉字，否则会读错。
+
+    兼容半角/全角括号。
+    """
+    text = text or ""
+    # 简体中文里混用的个别字，在日文里读法不同，pykakasi 可能读不出或读错，直接归一
+    text = text.replace("爱", "愛").replace("叶", "葉").replace("梦", "夢")
+
+    # 1) 整词注音（括号前 ≥2 个汉字）→ 用注音替换，保证特殊读法正确
+    text = re.sub(
+        r"([\u4e00-\u9fff]{2,})\(([\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]+)\)",
+        r"\2",
+        text,
+    )
+    text = re.sub(
+        r"([\u4e00-\u9fff]{2,})（([\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]+)）",
+        r"\2",
+        text,
+    )
+    # 2) 单字注音（括号前 1 个汉字）→ 剥离注音，保留汉字以维持词边界
+    text = re.sub(
+        r"([\u4e00-\u9fff])\(([\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]+)\)",
+        r"\1",
+        text,
+    )
+    text = re.sub(
+        r"([\u4e00-\u9fff])（([\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]+)）",
+        r"\1",
+        text,
+    )
+    return text
+
+
+def get_romaji(text):
+    """将日文文本转换为罗马音 (pykakasi hepburn)。
+
+    先剥离振假名注音，并对常见日文读法做归一化，避免
+    汉字误读、破音和「wo→o / ha→wa / he→e」等助词注音不准。
+    """
+    text = _strip_furigana(text or "")
+
+    # 日文引号「」『』是引用标记，不发音，pykakasi 会把它们误转成 ( )，先移除。
+    # 括号（）/() 则保留——注音已在 _strip_furigana 剥离，剩余的都是歌词本来的括号。
+    text = text.replace("「", "").replace("」", "").replace("『", "").replace("』", "")
+
+    # 助词读音归一化：は/へ 作助词读 wa/e，を 读 o
+    text = re.sub(r"は([、。！？\s]|$)", r"わ\1", text)
+    text = re.sub(r"を", "お", text)
+
     kks = kakasi()
     result = kks.convert(text)
-    romaji_text = " ".join([item["hepburn"] for item in result])
+    romaji_text = " ".join(
+        item["hepburn"] for item in result if (item.get("hepburn") or "").strip()
+    )
+    # 标点归一化：？/！/・ 原样保留会破坏罗马音可读性
+    romaji_text = re.sub(r"[？]", "?", romaji_text)
+    romaji_text = re.sub(r"[！]", "!", romaji_text)
+    romaji_text = re.sub(r"[・]", " ", romaji_text)
+    # 助词读音归一化：は(ha)→wa、へ(he)→e（pykakasi 常把助词标成 ha/he）
+    romaji_text = re.sub(r"(?<!\w)ha(?!\w)", "wa", romaji_text)
+    romaji_text = re.sub(r"(?<!\w)he(?!\w)", "e", romaji_text)
+    # 清理多余空格
+    romaji_text = re.sub(r"\s+", " ", romaji_text).strip()
     return romaji_text
 
 
 # ============================================================================
-# Groq Whisper Transcription API (via 11435 proxy, reuse llm.api_key)
+# Whisper 转录 API（OpenAI 兼容 /audio/transcriptions 端点，复用 llm.api_key）
 # ============================================================================
 
 
 def transcribe_with_groq_whisper(
-    audio_path: str,
-    whisper_api_config: Optional[Dict[str, Any]] = None,
-    api_key: Optional[str] = None,
-    language: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Transcribe audio via Groq Whisper API (multipart/form-data).
+    audio_path,
+    whisper_api_config=None,
+    api_key=None,
+    language=None,
+):
+    """调用 Whisper 转录 API（multipart/form-data，OpenAI 兼容端点）。
 
-    Returns a dict similar to local whisper.transcribe:
+    返回与本地 whisper.transcribe 类似的 dict:
       {"text": str, "segments": [{"start","end","text"}, ...], "language": str}
-    Raises on error (caller falls back to local).
+    失败时抛异常（由调用方回退本地）。
     """
     cfg = whisper_api_config or WHISPER_API_CONFIG
-    endpoint = cfg.get("endpoint", "http://127.0.0.1:11435/v1/audio/transcriptions")
+    endpoint = cfg.get("endpoint")
     model = cfg.get("model", "whisper-large-v3-turbo")
     timeout = cfg.get("timeout", 600)
     key = api_key or cfg.get("api_key") or LLM_API_CONFIG.get("api_key")
 
     if not key:
-        raise ValueError("Groq Whisper missing api_key")
+        raise ValueError("Groq Whisper 缺少 api_key")
 
     with open(audio_path, "rb") as f:
         files = {"file": (os.path.basename(audio_path), f, "audio/wav")}
@@ -4751,17 +4690,25 @@ def transcribe_with_groq_whisper(
         if cfg.get("prompt"):
             data["prompt"] = cfg["prompt"]
 
-        logger.info(f"Calling Groq Whisper ({model}): {audio_path}")
+        # 某些本地透传网关依赖显式 provider 提示来做路由，
+        # 否则裸模型名会被 auto-route 误路由到其它 provider 导致 501。
+        # 用 X-Provider header 传递 provider，网关据此走显式路由；
+        # provider 为空（直连 OpenAI 等）时则不带该 header，避免污染 multipart 请求。
+        provider_hint = cfg.get("provider", "")
+        headers = {"Authorization": f"Bearer {key}"}
+        if provider_hint:
+            headers["X-Provider"] = provider_hint
+        logger.info(f"调用 Whisper 转录 API ({model}): {audio_path}")
         resp = requests.post(
             endpoint,
-            headers={"Authorization": f"Bearer {key}"},
+            headers=headers,
             files=files,
             data=data,
             timeout=timeout,
         )
 
     if resp.status_code != 200:
-        raise Exception(f"Groq Whisper request failed: {resp.status_code} {resp.text[:300]}")
+        raise Exception(f"Whisper 转录请求失败: {resp.status_code} {resp.text[:300]}")
 
     result = resp.json()
     text = result.get("text", "")
@@ -4782,16 +4729,18 @@ def transcribe_with_groq_whisper(
 
 
 def transcribe_local_vad_guided(
-    audio_path: str,
-    whisper_model_size: str,
-    device: Optional[str],
-    vad_model_path: Optional[str] = None,
-    detected_lang: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Local Whisper + VAD-guided transcription (shared by dual-thread/compare).
+    audio_path,
+    whisper_model_size,
+    device,
+    vad_model_path=None,
+    detected_lang=None,
+):
+    """本地 Whisper + VAD 引导转录（从主流程抽离，供双线程/对比复用）。
 
-    Returns {"text", "segments", "language"}.
+    返回 {"text","segments","language"}。
     """
+    from collections import namedtuple  # noqa: F401
+
     whisper_model = load_whisper_model(whisper_model_size, device)
     whisper_options = {
         "language": detected_lang,
@@ -4815,7 +4764,9 @@ def transcribe_local_vad_guided(
 
     try:
         transcription = _transcribe_vad_guided(
-            whisper_model, audio_path, vad_whisper_options,
+            whisper_model,
+            audio_path,
+            vad_whisper_options,
             vad_pipeline=_get_vad_pipeline(),
         )
     finally:
@@ -4830,14 +4781,410 @@ def transcribe_local_vad_guided(
     }
 
 
-def _pick_best_transcription(
-    local: Dict[str, Any], remote: Dict[str, Any]
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Compare local vs Groq transcription quality and return the better one."""
+def transcribe_local_vad_guided_on_chunks(
+    chunks, tmpdir, whisper_model_size, device, vad_model_path=None, detected_lang=None
+):
+    """基于已切好的 VAD 块做本地 Whisper 转录（供双线程复用）。
+
+    chunks 为 [(block_start, block_end, chunk_path), ...]；返回值与
+    transcribe_local_vad_guided 一致。
+    """
+    from collections import namedtuple  # noqa: F401
+
+    whisper_model = load_whisper_model(whisper_model_size, device)
+    whisper_options = {
+        "language": detected_lang,
+        "task": "transcribe",
+        "fp16": True,
+        "verbose": False,
+        "temperature": [0.0, 0.2, 0.4, 0.6, 0.8],
+        "best_of": 5,
+        "beam_size": 5,
+        "patience": 1.0,
+        "condition_on_previous_text": False,
+        "compression_ratio_threshold": 5.0,
+        "logprob_threshold": None,
+        "no_speech_threshold": 1,
+        "suppress_tokens": "",
+    }
+
+    all_segments = []
+    try:
+        for block_start, block_end, chunk_path in chunks:
+            block_duration = block_end - block_start
+            segs, _ = _transcribe_single_block_with_fallback(
+                whisper_model,
+                chunk_path,
+                whisper_options,
+                block_duration,
+            )
+            for seg in segs:
+                seg_start = seg.get("start", 0)
+                seg_end = seg.get("end", 0)
+                text = seg.get("text", "").strip()
+                if not text or len(text) <= 1:
+                    continue
+                if text in (
+                    "歌詞",
+                    "歌词",
+                    "lyrics",
+                    "♪",
+                    "ご視聴ありがとうございました",
+                ):
+                    continue
+                all_segments.append(
+                    {
+                        "start": block_start + seg_start,
+                        "end": block_start + seg_end,
+                        "text": text,
+                    }
+                )
+    finally:
+        del whisper_model
+        cleanup_gpu()
+        _release_vad_pipeline()
+
+    all_segments.sort(key=lambda s: s["start"])
+    return {
+        "text": " ".join(s["text"] for s in all_segments),
+        "segments": all_segments,
+        "language": detected_lang or "unknown",
+    }
+
+
+def transcribe_groq_whisper_on_chunks(
+    chunks, tmpdir, whisper_api_config=None, api_key=None, language=None
+):
+    """基于已切好的 VAD 块逐块调用 Groq Whisper，返回与整段转录一致的 dict。
+
+    每块单独请求，避免把整段长音频一次性发给 API 触发 413。
+    时间戳同样锚定到块在原音频中的起点。
+
+    幻觉词过滤与 transcribe_local_vad_guided_on_chunks 保持一致：
+    whisper 对静音/短块会幻觉出固定短语（ご視聴ありがとうございました 等），
+    若只本地过滤而 Groq 不过滤，两路对比的字数就不公平。
+    """
+    all_segments = []
+    for block_start, block_end, chunk_path in chunks:
+        partial = transcribe_with_groq_whisper(
+            chunk_path, whisper_api_config, api_key, language
+        )
+        for seg in partial.get("segments", []):
+            text = seg.get("text", "").strip()
+            if not text or len(text) <= 1:
+                continue
+            if text in (
+                "歌詞",
+                "歌词",
+                "lyrics",
+                "♪",
+                "ご視聴ありがとうございました",
+            ):
+                continue
+            all_segments.append(
+                {
+                    "start": block_start + seg.get("start", 0),
+                    "end": block_start + seg.get("end", 0),
+                    "text": text,
+                }
+            )
+
+    all_segments.sort(key=lambda s: s["start"])
+    return {
+        "text": " ".join(s["text"] for s in all_segments),
+        "segments": all_segments,
+        "language": language or "unknown",
+    }
+
+
+def _transcription_quality_score(t):
+    """给一份转录打质量分（用于对比，非最终答案）。
+
+    字符数只是「信息量」，无法衡量「准确性」。这里补充几个启发式信号：
+      - 幻觉词（ご視聴ありがとうございました / 歌词 / ♪ 等）直接扣分
+      - 单字符碎片段越多越可疑（whisper 幻觉常表现为碎段）
+      - 段均字符数过低说明切得太碎，可能丢失连读语义
+    返回 dict，其中 score 越大越好（仅供参考，不直接当判胜唯一依据）。
+    """
+    segs = t.get("segments", []) or []
+    text = t.get("text", "").strip()
+    n_seg = len(segs)
+    chars = len(text)
+
+    hallucination_terms = ("ご視聴ありがとうございました", "歌词", "歌詞", "lyrics", "♪")
+    halluc_segs = sum(
+        1 for s in segs if any(h in (s.get("text") or "") for h in hallucination_terms)
+    )
+    tiny_segs = sum(1 for s in segs if len((s.get("text") or "").strip()) <= 1)
+
+    avg_chars_per_seg = chars / n_seg if n_seg else 0
+
+    return {
+        "chars": chars,
+        "n_seg": n_seg,
+        "halluc_segs": halluc_segs,
+        "tiny_segs": tiny_segs,
+        "avg_chars_per_seg": round(avg_chars_per_seg, 1),
+        # 幻觉词/碎段越多越低；段均字符过低也略降
+        "score": chars
+        - halluc_segs * 15
+        - tiny_segs * 3
+        - (0 if avg_chars_per_seg >= 3 else (3 - avg_chars_per_seg) * n_seg),
+    }
+
+
+def _dump_transcription_comparison(audio_path, local, remote, info):
+    """把 local / groq 两份完整转录并排落盘，供人工 A/B 对比准确性。
+
+    输出目录与歌词 LRC 同级（音频目录下 lrc_output），文件名带 .compare.txt。
+    对比文件含逐段时间戳，便于定位「哪一段哪一路错了」。
+    """
+    try:
+        audio_dir = os.path.dirname(audio_path)
+        out_dir = os.path.join(audio_dir, "lrc_output")
+        os.makedirs(out_dir, exist_ok=True)
+        name = os.path.splitext(os.path.basename(audio_path))[0]
+        path = os.path.join(out_dir, f"{name}.compare.txt")
+
+        def _fmt_segs(t):
+            lines = []
+            for s in (t or {}).get("segments", []):
+                st = s.get("start", 0)
+                mm = int(st // 60)
+                ss = st - mm * 60
+                lines.append(
+                    f"[{mm:02d}:{ss:06.3f}] {s.get('text', '').strip()}"
+                )
+            return lines
+
+        local_segs = _fmt_segs(local)
+        remote_segs = _fmt_segs(remote)
+        max_len = max(len(local_segs), len(remote_segs))
+
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("=" * 78 + "\n")
+            f.write(f"转录对比: {name}\n")
+            f.write(f"winner={info.get('winner')}  "
+                    f"local_chars={info.get('local_chars')}  "
+                    f"groq_chars={info.get('groq_chars')}\n")
+            f.write("=" * 78 + "\n")
+            f.write(f"{'LOCAL (large-v3)':<38} | GROQ (large-v3-turbo)\n")
+            f.write("-" * 78 + "\n")
+            for i in range(max_len):
+                l = local_segs[i] if i < len(local_segs) else ""
+                r = remote_segs[i] if i < len(remote_segs) else ""
+                f.write(f"{l:<38} | {r}\n")
+        logger.info(f"双线程转录对比已落盘: {path}")
+        return path
+    except Exception as e:
+        logger.warning(f"转录对比落盘失败: {e}")
+        return None
+
+
+def _merge_segments_by_time(segments, max_gap=3.0):
+    """把两份转录按时间对齐成「并排候选」结构。
+
+    返回 [(start, end, local_text, groq_text), ...]。
+    以 local 的句读为主干（local 倾向合并完整歌词句），把 groq 中时间上
+    重叠的段拼进来作为「另一种听法」的候选，供 LLM 选优纠错。
+    """
+    local_segs = sorted(
+        [s for s in segments.get("local", []) if s.get("text", "").strip()],
+        key=lambda s: s["start"],
+    )
+    groq_segs = sorted(
+        [s for s in segments.get("groq", []) if s.get("text", "").strip()],
+        key=lambda s: s["start"],
+    )
+
+    rows = []
+    for lseg in local_segs:
+        ls, le = lseg["start"], lseg["end"]
+        # 收集「中心点落在 local 句区间内」的 groq 段，避免边界处一段被两行重复引用
+        overlapping = [
+            g["text"].strip()
+            for g in groq_segs
+            if ls <= (g["start"] + g["end"]) / 2 <= le
+        ]
+        # 若没有任何 groq 段中心落进来（如 local 句很短），退化为重叠并集
+        if not overlapping:
+            overlapping = [
+                g["text"].strip()
+                for g in groq_segs
+                if g["end"] >= ls - 0.5 and g["start"] <= le + 0.5
+            ]
+        groq_text = " ".join(overlapping).strip()
+        rows.append((ls, le, lseg["text"].strip(), groq_text))
+
+    # 补齐只出现在 groq 中、完全无 local 对应的段（漏句保护）
+    covered_until = -1.0
+    for row in rows:
+        covered_until = max(covered_until, row[1])
+    for g in groq_segs:
+        if g["start"] > covered_until + 0.3:
+            rows.append((g["start"], g["end"], "", g["text"].strip()))
+            covered_until = g["end"]
+
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def _fuse_with_llm(local, remote, llm_api_config, detected_lang, filename=None, artist=None):
+    """用 LLM 融合 local 与 groq 两份转录，逐句选优并纠错。
+
+    输出与本地 transcription 结构一致（含 start/end/text 的 segments），
+    但 text 是 LLM 纠错后的最准原文。时间戳以 local 为主干保留，
+    保证不丢失同步歌词的时间轴。
+
+    filename/artist: 歌名/歌手上下文，帮助 LLM 判断专有名词（歌名梗、外来语等）。
+    """
+    endpoint = llm_api_config.get("endpoint")
+    model_name = llm_api_config.get("model")
+    api_key = llm_api_config.get("api_key")
+    timeout = llm_api_config.get("timeout", 300)
+    max_tokens = llm_api_config.get("max_tokens", 8000)
+
+    if not model_name or not api_key:
+        logger.warning("LLM 融合缺少 model/api_key，跳过融合")
+        return local
+
+    rows = _merge_segments_by_time({"local": local["segments"], "groq": remote["segments"]})
+
+    # 构造给 LLM 的并排文本（带行号，便于逐行输出）
+    lines = []
+    for i, (ls, le, lt, gt) in enumerate(rows):
+        lt = lt if lt else "（无）"
+        gt = gt if gt else "（无）"
+        lines.append(f"行{i + 1:03d} | A(local): {lt} | B(groq): {gt}")
+    side_by_side = "\n".join(lines)
+
+    # 歌名/歌手上下文（若可用），帮助 LLM 判断专有名词与歌名梗
+    context_lines = []
+    if filename:
+        context_lines.append(f"歌曲文件名: {filename}")
+    if artist:
+        context_lines.append(f"歌手: {artist}")
+    context_block = ("\n".join(context_lines) + "\n") if context_lines else ""
+
+    prompt = (
+        "你是歌词校对专家。下面是同一首歌的两份自动语音识别结果，"
+        "A 与 B 逐行对应（可能措辞略有差异，其中一份可能含有识别错误）。\n"
+        f"{context_block}"
+        "请逐行输出「最准确的歌词原文」，规则：\n"
+        "1. 逐行对照 A、B 两份，判断哪份正确，或综合两者纠正错词（如把错的片假名/错字改回正确假名、补回缺失助词、纠正误识别的外来语/专有名词）。\n"
+        "2. 保持歌词原有的句读与语气，不意译、不增删歌词含义，只修正「识别错误」。\n"
+        "3. 若提供了歌曲文件名/歌手，参考它们判断专有名词（歌名梗、角色名、品牌名等）的正确写法。\n"
+        "4. 输出格式严格为 JSON 数组，每个元素 `{\"line\": <行号>, \"text\": <纠正后的原文>}`，行号与输入一一对应，绝不遗漏、绝不新增。\n"
+        "5. 不要输出任何解释或额外文字，只输出 JSON。\n"
+        f"语言: {detected_lang or 'auto'}\n"
+        f"输入：\n{side_by_side}"
+    )
+
+    payload = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,  # 低温度，减少随机性，保证输出稳定
+    }
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+
+    try:
+        logger.info(f"调用 LLM 融合并纠错转录（{len(rows)} 行）")
+        resp = requests.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            logger.error(f"LLM 融合失败: {resp.status_code} {resp.text[:200]}")
+            return local
+        content = resp.json()["choices"][0]["message"]["content"]
+        corrected = _parse_fusion_json(content, len(rows))
+        if corrected is None:
+            logger.warning("LLM 融合输出无法解析，回退 local")
+            return local
+
+        merged_segments = []
+        for i, (ls, le, lt, gt) in enumerate(rows):
+            text = corrected.get(i + 1) or lt or gt
+            if not text.strip():
+                continue
+            merged_segments.append(
+                {"start": ls, "end": le, "text": text.strip()}
+            )
+        return {
+            "text": " ".join(s["text"] for s in merged_segments),
+            "segments": merged_segments,
+            "language": local.get("language", detected_lang),
+        }
+    except Exception as e:
+        logger.error(f"LLM 融合异常: {e}")
+        return local
+
+
+def _parse_fusion_json(content, n_lines):
+    """解析 LLM 融合返回的 JSON 数组，返回 {行号: 文本}；失败返回 None。"""
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+    try:
+        data = json.loads(text)
+    except Exception:
+        # 尝试截取首个 [...] 段
+        m = re.search(r"\[.*\]", text, re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except Exception:
+            return None
+
+    if not isinstance(data, list):
+        return None
+    result = {}
+    for it in data:
+        if not isinstance(it, dict):
+            continue
+        ln = it.get("line") or it.get("行号") or it.get("index")
+        txt = it.get("text") or it.get("原文") or it.get("corrected")
+        if ln is None or txt is None:
+            continue
+        try:
+            result[int(ln)] = str(txt).strip()
+        except (ValueError, TypeError):
+            continue
+    return result or None
+
+
+def _pick_best_transcription(local, remote):
+    """对比本地与 Groq 转录质量，返回较优者及质量信息。
+
+    打分：优先字符数（歌词信息量），辅以平均段时长合理性。
+    简单启发式：Groq whisper-large-v3-turbo 通常更优，但若本地字符数显著
+    更多（幻觉防护已由 VAD 处理），则取本地。
+
+    注意：字符数无法衡量词级准确性（错词也可能字数相当），
+    真正严谨的对比需人工 A/B —— 见 _dump_transcription_comparison。
+    """
     local_chars = len(local.get("text", "").strip())
     remote_chars = len(remote.get("text", "").strip())
 
-    info = {"local_chars": local_chars, "groq_chars": remote_chars, "winner": None}
+    local_q = _transcription_quality_score(local)
+    remote_q = _transcription_quality_score(remote)
+
+    info = {
+        "local_chars": local_chars,
+        "groq_chars": remote_chars,
+        "local_quality": local_q,
+        "groq_quality": remote_q,
+        "winner": None,
+    }
 
     if remote_chars == 0 and local_chars > 0:
         info["winner"] = "local"
@@ -4846,54 +5193,81 @@ def _pick_best_transcription(
         info["winner"] = "groq"
         return remote, info
 
+    # Groq 领先 15% 以上 → 用 Groq；否则本地领先 20% 以上 → 用本地
     if remote_chars >= local_chars * 1.15:
         info["winner"] = "groq"
         return remote, info
     if local_chars >= remote_chars * 1.20:
         info["winner"] = "local"
         return local, info
+    # 相近时优先 Groq（更好模型），本地兜底
     info["winner"] = "groq" if remote_chars >= local_chars else "local"
     return (remote if remote_chars >= local_chars else local), info
 
 
 def transcribe_dual_thread(
-    audio_path: str,
-    whisper_model_size: str,
-    device: Optional[str],
-    vad_model_path: Optional[str] = None,
-    detected_lang: Optional[str] = None,
-    whisper_api_config: Optional[Dict[str, Any]] = None,
-    api_key: Optional[str] = None,
-    compare_quality: bool = False,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Dual-thread transcription: local GPU Whisper + Groq Whisper API in parallel.
+    audio_path,
+    whisper_model_size,
+    device,
+    vad_model_path=None,
+    detected_lang=None,
+    whisper_api_config=None,
+    api_key=None,
+    compare_quality=False,
+    dump_audio_path=None,
+    llm_api_config=None,
+    filename=None,
+    artist=None,
+):
+    """双线程转录：本地 GPU Whisper + Groq Whisper API 并行。
 
-    At most two threads run simultaneously (local GPU + API).
-    When compare_quality=True, both results are compared.
+    本地与 Groq 共用同一份 VAD 语音切片：先 VAD 切块，再两路并行处理，
+    保证与纯本地工作流（Demucs → VAD 切片 → Whisper）行为一致，同时避免
+    Groq 收到整段长音频触发 413 请求体超限。
+
+    至多两条线程同时运行，符合「本地 GPU + API 并行」的双线程约束。
+    当 compare_quality=True 时，两个结果都返回以便对比质量。
+
+    dump_audio_path: 对比落盘所用的音频路径（通常为原始音频）。
+    audio_path 在调用方常是 Demucs 分离出的 temp 人声文件（transcribe 用），
+    若用 temp 路径落盘对比文件，会随 Demucs 临时目录一起被 shutil.rmtree 清理。
+    故落盘改用 dump_audio_path（原始音频），转录仍用 audio_path（人声）。
     """
     if not whisper_api_config:
         whisper_api_config = WHISPER_API_CONFIG
 
-    local_result: List[Optional[Dict[str, Any]]] = [None]
-    remote_result: List[Optional[Dict[str, Any]]] = [None]
-    remote_error: List[Optional[str]] = [None]
+    # 先做一次 VAD 切片，本地与 Groq 共用同一份块
+    chunks, tmpdir = _split_speech_blocks(audio_path)
 
-    def run_local() -> None:
+    local_result = [None]
+    remote_result = [None]
+    remote_error = [None]
+
+    def run_local():
         try:
-            local_result[0] = transcribe_local_vad_guided(
-                audio_path, whisper_model_size, device, vad_model_path, detected_lang
+            local_result[0] = transcribe_local_vad_guided_on_chunks(
+                chunks,
+                tmpdir,
+                whisper_model_size,
+                device,
+                vad_model_path,
+                detected_lang,
             )
         except Exception as e:
-            logger.error(f"Local Whisper transcription failed: {e}")
+            logger.error(f"本地 Whisper 转录失败: {e}")
             local_result[0] = None
 
-    def run_remote() -> None:
+    def run_remote():
         try:
-            remote_result[0] = transcribe_with_groq_whisper(
-                audio_path, whisper_api_config, api_key, detected_lang
+            remote_result[0] = transcribe_groq_whisper_on_chunks(
+                chunks,
+                tmpdir,
+                whisper_api_config,
+                api_key,
+                detected_lang,
             )
         except Exception as e:
-            logger.error(f"Groq Whisper transcription failed: {e}")
+            logger.error(f"Groq Whisper 转录失败: {e}")
             remote_error[0] = str(e)
 
     t1 = threading.Thread(target=run_local, daemon=True)
@@ -4903,22 +5277,59 @@ def transcribe_dual_thread(
     t1.join()
     t2.join()
 
+    # 两路都结束后再清理共享的块目录
+    if tmpdir:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
     local = local_result[0]
     remote = remote_result[0]
 
     if local is None and remote is None:
-        raise Exception(f"Both local and Groq Whisper failed: {remote_error[0] or 'unknown'}")
-
+        raise Exception(f"本地与 Groq Whisper 均失败: {remote_error[0] or '未知错误'}")
     if local is None:
-        return remote, {"winner": "groq", "local_error": None, "groq_chars": len(remote["text"])}
+        return remote, {
+            "winner": "groq",
+            "local_error": None,
+            "groq_chars": len(remote["text"]),
+        }
     if remote is None:
-        return local, {"winner": "local", "groq_error": remote_error[0], "local_chars": len(local["text"])}
+        return local, {
+            "winner": "local",
+            "groq_error": remote_error[0],
+            "local_chars": len(local["text"]),
+        }
+
+    # ★ LLM 融合纠错（主流程）：把 local 与 groq 两份转录逐句交给 LLM 选优+纠错，
+    #   产出最准的日语原文，时间戳沿用 local（保证同步歌词时间轴）。
+    #   这是最终目标（得到准确歌词），而非选边站；仅当 llm_api_config 可用时启用。
+    enable_fusion = bool(
+        (whisper_api_config or {}).get("enable_fusion", False)
+    )
+    if enable_fusion and llm_api_config:
+        info = _pick_best_transcription(local, remote)[1]
+        info["groq_error"] = None
+        if compare_quality:
+            _dump_transcription_comparison(
+                dump_audio_path or audio_path, local, remote, info
+            )
+        fused = _fuse_with_llm(
+            local, remote, llm_api_config, detected_lang, filename, artist
+        )
+        info["fused"] = True
+        return fused, info
 
     if compare_quality:
         best, info = _pick_best_transcription(local, remote)
         info["groq_error"] = None
+        # 落盘两份完整转录，供人工 A/B 对比准确性（字符数无法衡量错词）。
+        # 用 dump_audio_path（原始音频）而非 audio_path（temp 人声），
+        # 否则对比文件会随 Demucs 临时目录一起被清理。
+        _dump_transcription_comparison(
+            dump_audio_path or audio_path, local, remote, info
+        )
         return best, info
 
+    # 非对比模式：优先 Groq（更好模型），失败已回退本地
     return remote, {
         "winner": "groq",
         "local_chars": len(local["text"]),
@@ -4926,10 +5337,10 @@ def transcribe_dual_thread(
     }
 
 
-def generate_lrc_from_audio_romaji(audio_path: str) -> Optional[str]:
-    """Extract lyrics from processed audio and generate LRC content (trilingual: JP + romaji + ZH)."""
+def generate_lrc_from_audio_romaji(audio_path):
+    """从处理后的音频提取歌词并生成 LRC 内容（三语：日语+罗马音+中文）。"""
     try:
-        audio = MutagenFile(audio_path)
+        audio = File(audio_path)
         if audio is None:
             return None
 
@@ -4958,14 +5369,12 @@ def generate_lrc_from_audio_romaji(audio_path: str) -> Optional[str]:
             return None
         return "\n".join(lrc_lines)
     except Exception as e:
-        logger.warning(f"Error generating LRC content: {e}")
+        logger.warning(f"生成 LRC 内容时出错: {e}")
         return None
 
 
-def save_lrc_file_romaji(
-    audio_path: str, output_base_dir: Optional[str] = None
-) -> Optional[str]:
-    """Save trilingual LRC to lrc_romaji subdirectory (mode 7)."""
+def save_lrc_file_romaji(audio_path, output_base_dir=None):
+    """保存三语 LRC 到输入目录下的 lrc_romaji 文件夹（mode 7）。"""
     try:
         if output_base_dir is None:
             output_base_dir = os.path.dirname(audio_path)
@@ -4975,40 +5384,38 @@ def save_lrc_file_romaji(
         name, _ = os.path.splitext(base_name)
         lrc_content = generate_lrc_from_audio_romaji(audio_path)
         if not lrc_content:
-            logger.warning(f"Cannot generate LRC content: {audio_path}")
+            logger.warning(f"无法生成 LRC 内容: {audio_path}")
             return None
         lrc_output_path = os.path.join(lrc_output_dir, f"{name}.lrc")
         with open(lrc_output_path, "w", encoding="utf-8") as f:
             f.write(lrc_content)
-        logger.info(f"LRC file saved to: {lrc_output_path}")
+        logger.info(f"LRC 文件已保存至: {lrc_output_path}")
         return lrc_output_path
     except Exception as e:
-        logger.error(f"Error saving LRC file: {e}")
+        logger.error(f"保存 LRC 文件时出错: {e}")
         logger.error(traceback.format_exc())
         return None
 
 
 # ============================================================================
-# Mode 7: Romaji Batch Processing
+# mode 7: 罗马音批量处理
 # ============================================================================
 
 
-def process_audio_file_with_romaji(
-    audio_path: str, output_dir: str
-) -> Tuple[bool, Optional[str], Optional[str]]:
-    """Add romaji to bilingual lyrics for a single audio file (mode 7 core)."""
+def process_audio_file_with_romaji(audio_path, output_dir):
+    """为单个音频的双语歌词添加罗马音（mode 7 核心）。"""
     try:
-        logger.info(f"Processing audio file: {audio_path}")
-        audio = MutagenFile(audio_path)
+        logger.info(f"处理音频文件: {audio_path}")
+        audio = File(audio_path)
         if audio is None:
-            return False, None, "Cannot recognize audio file"
+            return False, None, "无法识别音频文件"
 
         has_lyrics, lyrics_type, lyrics_info = check_embedded_lyrics(audio_path)
         if not has_lyrics:
             detailed_reason = diagnose_no_lyrics_reason(audio_path)
-            error_msg = f"No embedded lyrics\nDetailed diagnosis:\n{detailed_reason}"
-            logger.info(f"File has no embedded lyrics: {audio_path}")
-            logger.info(f"Detailed diagnosis:\n{detailed_reason}")
+            error_msg = f"无嵌入歌词\n详细诊断:\n{detailed_reason}"
+            logger.info(f"文件无嵌入歌词: {audio_path}")
+            logger.info(f"详细诊断:\n{detailed_reason}")
             return False, None, error_msg
 
         os.makedirs(output_dir, exist_ok=True)
@@ -5022,46 +5429,44 @@ def process_audio_file_with_romaji(
         elif ext.lower() == ".flac":
             success, error = process_flac_lyrics_with_romaji(output_path, lyrics_info)
         else:
-            logger.warning(f"Unsupported format: {ext}")
-            return False, None, f"Unsupported format: {ext}"
+            logger.warning(f"不支持的格式: {ext}")
+            return False, None, f"不支持的格式: {ext}"
 
         if success:
-            logger.info(f"File processed successfully: {output_path}")
+            logger.info(f"成功处理文件: {output_path}")
             lrc_path = save_lrc_file_romaji(output_path, os.path.dirname(audio_path))
             if lrc_path:
-                logger.info(f"LRC lyrics file saved: {lrc_path}")
+                logger.info(f"LRC 歌词文件已保存: {lrc_path}")
             return True, output_path, None
         else:
-            logger.error(f"Processing failed: {error}")
+            logger.error(f"处理失败: {error}")
             if os.path.exists(output_path):
                 os.remove(output_path)
             return False, None, error
     except Exception as e:
-        logger.error(f"Error processing file: {e}")
+        logger.error(f"处理文件时出错: {e}")
         logger.error(traceback.format_exc())
         return False, None, str(e)
 
 
-def process_mp3_lyrics_with_romaji(
-    audio_path: str, lyrics_info: Dict[str, Any]
-) -> Tuple[bool, Optional[str]]:
-    """Process MP3 lyric tags to add romaji."""
+def process_mp3_lyrics_with_romaji(audio_path, lyrics_info):
+    """处理 MP3 歌词标签，添加罗马音（保持 1.py 的简洁逻辑）。"""
     try:
-        audio = MutagenFile(audio_path)
+        audio = File(audio_path)
         if audio is None or not audio.tags:
-            return False, "Cannot read MP3 tags"
+            return False, "无法读取MP3标签"
 
         processed_tags = []
 
         uslt_frames = audio.tags.getall("USLT")
-        for frame in uslt_frames:
+        for i, frame in enumerate(uslt_frames):
             lyrics_lines = frame.text.split("\n")
             processed_lyrics = add_romaji(lyrics_lines)
             frame.text = "\n".join(processed_lyrics)
             processed_tags.append("USLT")
 
         sylt_frames = audio.tags.getall("SYLT")
-        for frame in sylt_frames:
+        for i, frame in enumerate(sylt_frames):
             lyrics_lines = []
             for text, timestamp in frame.text:
                 lyrics_lines.append(f"{_format_timestamp(timestamp)}{text}")
@@ -5096,43 +5501,40 @@ def process_mp3_lyrics_with_romaji(
                 processed_tags.append(tag)
 
         if not processed_tags:
-            return False, "No lyric tags found"
+            return False, "未找到任何歌词标签"
 
         audio.save()
         logger.info(
-            f"MP3 processing complete, {len(processed_tags)} tag(s) processed: {', '.join(processed_tags)}"
+            f"MP3 处理完成，共处理 {len(processed_tags)} 个歌词标签: {', '.join(processed_tags)}"
         )
         return True, None
     except Exception as e:
-        logger.error(f"Error processing MP3 lyrics: {e}")
+        logger.error(f"处理 MP3 歌词时出错: {e}")
         logger.error(traceback.format_exc())
         return False, str(e)
 
 
-def process_flac_lyrics_with_romaji(
-    audio_path: str, lyrics_info: Dict[str, Any]
-) -> Tuple[bool, Optional[str]]:
-    """Process FLAC lyric tags to add romaji."""
+def process_flac_lyrics_with_romaji(audio_path, lyrics_info):
+    """处理 FLAC 歌词标签，添加罗马音（保持 1.py 的简洁逻辑）。"""
     try:
         audio = FLAC(audio_path)
         if audio is None:
-            return False, "Cannot read FLAC file"
+            return False, "无法读取FLAC文件"
 
         processed_tags = []
         synced_fields = ["SYNCED LYRICS", "SYNCED_LYRICS", "slyrics", "SLYRICS"]
         for field in synced_fields:
             if field in audio.tags:
-                logger.info(f"Processing {field} lyrics...")
+                logger.info(f"处理 {field} 歌词...")
                 lyrics_lines = audio.tags[field]
                 text_lines = []
-                for raw in lyrics_lines:
-                    for line in str(raw).splitlines():
-                        parsed = _parse_timestamp_line(line)
-                        if parsed:
-                            ts, text = parsed
-                            text_lines.append(f"{_format_timestamp(ts)}{text.strip()}")
-                        else:
-                            text_lines.append(line)
+                for line in lyrics_lines:
+                    parsed = _parse_timestamp_line(line)
+                    if parsed:
+                        ts, text = parsed
+                        text_lines.append(f"{_format_timestamp(ts)}{text.strip()}")
+                    else:
+                        text_lines.append(line)
                 processed_lyrics = add_romaji(text_lines)
                 audio.tags[field] = processed_lyrics
                 processed_tags.append(field)
@@ -5140,38 +5542,36 @@ def process_flac_lyrics_with_romaji(
         unsynced_fields = ["LYRICS", "lyrics", "UNSYNCED LYRICS", "UNSYNCED_LYRICS"]
         for field in unsynced_fields:
             if field in audio.tags:
-                logger.info(f"Processing {field} lyrics...")
+                logger.info(f"处理 {field} 歌词...")
                 lyrics_content = audio.tags[field][0] if audio.tags[field] else ""
                 processed_lyrics = add_romaji(lyrics_content.split("\n"))
                 audio.tags[field] = ["\n".join(processed_lyrics)]
                 processed_tags.append(field)
 
         if not processed_tags:
-            return False, "No lyric tags found"
+            return False, "未找到任何歌词标签"
 
         audio.save()
         logger.info(
-            f"FLAC processing complete, {len(processed_tags)} tag(s) processed: {', '.join(processed_tags)}"
+            f"FLAC 处理完成，共处理 {len(processed_tags)} 个歌词标签: {', '.join(processed_tags)}"
         )
         return True, None
     except Exception as e:
-        logger.error(f"Error processing FLAC lyrics: {e}")
+        logger.error(f"处理 FLAC 歌词时出错: {e}")
         logger.error(traceback.format_exc())
         return False, str(e)
 
 
-def process_files_and_folders_romaji(
-    input_paths: List[str],
-) -> Optional[List[Dict[str, Any]]]:
-    """Batch-process files/folders to add romaji to Japanese lyrics (mode 7)."""
-    audio_files: List[str] = []
+def process_files_and_folders_romaji(input_paths):
+    """批量处理文件/文件夹，为日语歌词添加罗马音（mode 7）。"""
+    audio_files = []
 
     for path in input_paths:
         if os.path.isfile(path):
             if path.lower().endswith((".mp3", ".flac")):
                 audio_files.append(path)
             else:
-                logger.warning(f"Skipping non-audio file: {path}")
+                logger.warning(f"跳过非音频文件: {path}")
         elif os.path.isdir(path):
             for root, dirs, files in os.walk(path):
                 if "audio_with_romaji" in dirs:
@@ -5181,17 +5581,17 @@ def process_files_and_folders_romaji(
                     if file.lower().endswith((".mp3", ".flac")):
                         audio_files.append(os.path.join(root, file))
         else:
-            logger.warning(f"Path does not exist: {path}")
+            logger.warning(f"路径不存在: {path}")
 
     if not audio_files:
-        logger.error("No audio files found to process")
-        return None
+        logger.error("未找到任何需要处理的音频文件")
+        return
 
-    logger.info(f"Found {len(audio_files)} audio file(s) to process")
+    logger.info(f"总共找到 {len(audio_files)} 个需要处理的音频文件")
     results = []
     for i, audio_file in enumerate(audio_files, 1):
         logger.info(f"{'='*60}")
-        logger.info(f"Processing file {i}/{len(audio_files)}: {audio_file}")
+        logger.info(f"开始处理第 {i}/{len(audio_files)} 个文件: {audio_file}")
         output_dir = os.path.join(os.path.dirname(audio_file), "audio_with_romaji")
         success, output_path, error = process_audio_file_with_romaji(
             audio_file, output_dir
@@ -5205,70 +5605,70 @@ def process_files_and_folders_romaji(
             }
         )
         if success:
-            logger.info(f"File processing complete: {output_path}")
+            logger.info(f"文件处理完成: {output_path}")
         else:
-            logger.error(f"File processing failed: {error}")
+            logger.error(f"文件处理失败: {error}")
 
     successful = sum(1 for r in results if r["success"])
     failed = len(results) - successful
     logger.info("=" * 60)
-    logger.info("Processing summary:")
-    logger.info(f"  Total files: {len(results)}")
-    logger.info(f"  Successful:  {successful}")
-    logger.info(f"  Failed:      {failed}")
+    logger.info("处理完成总结:")
+    logger.info(f"  总文件数: {len(results)}")
+    logger.info(f"  成功处理: {successful}")
+    logger.info(f"  处理失败: {failed}")
     logger.info("=" * 60)
     if failed > 0:
         logger.info("=" * 60)
-        logger.info("Failed file details:")
+        logger.info("失败的文件详情:")
         logger.info("=" * 60)
         for result in results:
             if not result["success"]:
-                logger.info(f"\nFile: {result['file']}")
-                logger.info(f"Error:\n{result['error']}")
+                logger.info(f"\n文件: {result['file']}")
+                logger.info(f"错误信息:\n{result['error']}")
                 logger.info("-" * 60)
     return results
 
 
 # ============================================================================
-# Mode 8: Lyrics Diagnosis / Viewing
+# mode 8: 歌词诊断 / 查看
 # ============================================================================
 
 
-def diagnose_no_lyrics_reason(audio_path: str) -> str:
-    """Diagnose why a file has no embedded lyrics."""
+def diagnose_no_lyrics_reason(audio_path):
+    """诊断文件无嵌入歌词的具体原因。"""
     try:
-        audio = MutagenFile(audio_path)
+        audio = File(audio_path)
         if audio is None:
-            return "Cannot recognize audio file format"
+            return "无法识别音频文件格式"
 
         diagnosis = []
         file_ext = os.path.splitext(audio_path)[1].lower()
         file_size = os.path.getsize(audio_path)
         diagnosis.append(
-            f"File format: {file_ext}, File size: {file_size / 1024 / 1024:.2f} MB"
+            f"文件格式: {file_ext}, 文件大小: {file_size / 1024 / 1024:.2f} MB"
         )
 
         if hasattr(audio, "info"):
             info = audio.info
-            diagnosis.append("\n=== Audio File Properties ===")
+            diagnosis.append(f"\n=== 音频文件属性 ===")
             if hasattr(info, "length"):
                 minutes = int(info.length // 60)
                 seconds = int(info.length % 60)
                 diagnosis.append(
-                    f"  Duration: {minutes}:{seconds:02d} ({info.length:.2f}s)"
+                    f"  时长: {minutes}:{seconds:02d} ({info.length:.2f}秒)"
                 )
             if hasattr(info, "bitrate"):
-                diagnosis.append(f"  Bitrate: {info.bitrate / 1000:.0f} kbps")
+                diagnosis.append(f"  比特率: {info.bitrate / 1000:.0f} kbps")
             if hasattr(info, "sample_rate"):
-                diagnosis.append(f"  Sample rate: {info.sample_rate} Hz")
+                diagnosis.append(f"  采样率: {info.sample_rate} Hz")
             if hasattr(info, "channels"):
-                diagnosis.append(f"  Channels: {info.channels}")
+                diagnosis.append(f"  声道数: {info.channels}")
             if hasattr(info, "bits_per_sample"):
-                diagnosis.append(f"  Bit depth: {info.bits_per_sample} bit")
-            diagnosis.append(f"  Actual file type: {type(audio).__name__}")
+                diagnosis.append(f"  位深度: {info.bits_per_sample} bit")
+            diagnosis.append(f"  实际文件类型: {type(audio).__name__}")
 
         if audio.tags is None:
-            diagnosis.append("File has no metadata tags")
+            diagnosis.append("文件没有任何元数据标签")
         else:
             if isinstance(audio.tags, ID3):
                 all_frames = {}
@@ -5285,44 +5685,44 @@ def diagnose_no_lyrics_reason(audio_path: str) -> str:
                     else:
                         all_frames[frame_id].append(f"desc='{frame_desc}'")
                 diagnosis.append(
-                    f"\n=== All ID3 Tag Frames ({len(all_frames)} types) ==="
+                    f"\n=== 文件包含的所有ID3标签帧 ({len(all_frames)} 种) ==="
                 )
                 for frame_id, infos in sorted(all_frames.items()):
                     diagnosis.append(
-                        f"  [{frame_id}] ({len(infos)}): {'; '.join(infos[:2])}"
+                        f"  [{frame_id}] ({len(infos)}个): {'; '.join(infos[:2])}"
                     )
 
                 sylt_frames = audio.tags.getall("SYLT")
                 uslt_frames = audio.tags.getall("USLT")
                 if sylt_frames:
                     diagnosis.append(
-                        f"\nFound SYLT sync lyrics tag(s): {len(sylt_frames)}"
+                        f"\n找到SYLT同步歌词标签，共 {len(sylt_frames)} 个"
                     )
                     if sylt_frames[0].text:
-                        diagnosis.append(f"   SYLT line count: {len(sylt_frames[0].text)}")
+                        diagnosis.append(f"   SYLT内容行数: {len(sylt_frames[0].text)}")
                     else:
-                        diagnosis.append("   SYLT tag exists but content is empty")
+                        diagnosis.append("   SYLT标签存在但内容为空")
                 else:
-                    diagnosis.append("\nNo SYLT sync lyrics tag found")
+                    diagnosis.append("\n未找到SYLT同步歌词标签")
                 if uslt_frames:
                     diagnosis.append(
-                        f"Found USLT unsync lyrics tag(s): {len(uslt_frames)}"
+                        f"找到USLT非同步歌词标签，共 {len(uslt_frames)} 个"
                     )
                     if hasattr(uslt_frames[0], "text") and uslt_frames[0].text:
                         content = uslt_frames[0].text
-                        diagnosis.append(f"   USLT content length: {len(content)} chars")
+                        diagnosis.append(f"   USLT内容长度: {len(content)} 字符")
                         diagnosis.append(
-                            f"   USLT content preview: {content[:100].replace(chr(10), chr(92) + 'n')}..."
+                            f"   USLT内容预览: {content[:100].replace(chr(10), chr(92) + 'n')}..."
                         )
                     else:
-                        diagnosis.append("   USLT tag exists but content is empty")
+                        diagnosis.append("   USLT标签存在但内容为空")
                 else:
-                    diagnosis.append("No USLT unsync lyrics tag found")
+                    diagnosis.append("未找到USLT非同步歌词标签")
 
                 txxx_frames = audio.tags.getall("TXXX")
                 if txxx_frames:
                     diagnosis.append(
-                        f"\n=== TXXX Custom Tags ({len(txxx_frames)}) ==="
+                        f"\n=== TXXX自定义标签 ({len(txxx_frames)} 个) ==="
                     )
                     for txxx in txxx_frames[:10]:
                         desc = getattr(txxx, "desc", "N/A")
@@ -5337,13 +5737,13 @@ def diagnose_no_lyrics_reason(audio_path: str) -> str:
                     ]
                     if lyric_related:
                         diagnosis.append(
-                            f"  Lyric-related TXXX tags: {[f.desc for f in lyric_related]}"
+                            f"  其中歌词相关的TXXX标签: {[f.desc for f in lyric_related]}"
                         )
             elif isinstance(audio, FLAC):
                 if audio.tags:
                     all_keys = list(audio.tags.keys())
                     diagnosis.append(
-                        f"\n=== All Vorbis Tags ({len(all_keys)}) ==="
+                        f"\n=== 文件包含的所有Vorbis标签 ({len(all_keys)} 个) ==="
                     )
                     for key in sorted(all_keys):
                         value = audio.tags[key]
@@ -5353,42 +5753,53 @@ def diagnose_no_lyrics_reason(audio_path: str) -> str:
                             value_str = str(value)[:50]
                         diagnosis.append(f"  [{key}]: {value_str}")
                     lyric_fields = [
-                        "LYRICS", "lyrics", "LYRIC", "lyric",
-                        "SYNCED LYRICS", "SYNCED_LYRICS", "slyrics", "SLYRICS",
+                        "LYRICS",
+                        "lyrics",
+                        "LYRIC",
+                        "lyric",
+                        "SYNCED LYRICS",
+                        "SYNCED_LYRICS",
+                        "slyrics",
+                        "SLYRICS",
                     ]
                     found_lyric_fields = [f for f in lyric_fields if f in audio.tags]
                     if found_lyric_fields:
                         diagnosis.append(
-                            f"\nLyric-related fields found: {', '.join(found_lyric_fields)}"
+                            f"\n找到歌词相关字段: {', '.join(found_lyric_fields)}"
                         )
                         for field in found_lyric_fields:
                             content = audio.tags[field]
                             if isinstance(content, list):
-                                diagnosis.append(f"   {field}: {len(content)} lines")
+                                diagnosis.append(f"   {field}: {len(content)} 行")
                             else:
                                 diagnosis.append(
-                                    f"   {field}: {len(str(content))} chars"
+                                    f"   {field}: {len(str(content))} 字符"
                                 )
                     else:
-                        diagnosis.append("\nNo lyric-related fields found")
+                        diagnosis.append("\n未找到任何歌词相关字段")
                     potential_lyric_fields = [
                         k
                         for k in all_keys
                         if any(
                             keyword in k.lower()
                             for keyword in [
-                                "lyric", "text", "comment", "unsync", "sync", "lrc",
+                                "lyric",
+                                "text",
+                                "comment",
+                                "unsync",
+                                "sync",
+                                "lrc",
                             ]
                         )
                     ]
                     if potential_lyric_fields:
                         diagnosis.append(
-                            f"\nFields possibly containing lyrics: {potential_lyric_fields}"
+                            f"\n发现可能包含歌词的其他字段: {potential_lyric_fields}"
                         )
                 else:
-                    diagnosis.append("FLAC file has no Vorbis tags")
+                    diagnosis.append("FLAC文件没有任何Vorbis标签")
             else:
-                diagnosis.append(f"Unknown audio format type: {type(audio)}")
+                diagnosis.append(f"未知的音频格式类型: {type(audio)}")
 
         audio_dir = os.path.dirname(audio_path)
         audio_name = os.path.splitext(os.path.basename(audio_path))[0]
@@ -5398,12 +5809,12 @@ def diagnose_no_lyrics_reason(audio_path: str) -> str:
             if os.path.exists(exact_path):
                 external_lyrics.append(exact_path)
         if external_lyrics:
-            diagnosis.append(f"\nExternal lyric files found: {', '.join(external_lyrics)}")
+            diagnosis.append(f"\n找到外部歌词文件: {', '.join(external_lyrics)}")
             diagnosis.append(
-                "   Hint: external lyric files won't be processed; embed them first"
+                "   提示: 外部歌词文件不会被此功能处理，需要先嵌入到音频文件中"
             )
         else:
-            diagnosis.append("\nNo external lyric files found (.lrc, .txt, .srt, etc.)")
+            diagnosis.append("\n未找到外部歌词文件 (.lrc, .txt, .srt等)")
 
         title = None
         artist = None
@@ -5429,17 +5840,17 @@ def diagnose_no_lyrics_reason(audio_path: str) -> str:
                 or "纯音乐" in title_text
                 or "伴奏" in title_text
             ):
-                diagnosis.append("\nFilename or title suggests it might be instrumental")
+                diagnosis.append("\n文件名或标题暗示可能是纯音乐")
 
         return "\n".join(diagnosis)
     except Exception as e:
-        return f"Diagnosis error: {e}"
+        return f"诊断过程中出错: {e}"
 
 
-def extract_lyrics(file_path: str) -> None:
-    """View embedded lyrics (mode 8 entry)."""
+def extract_lyrics(file_path):
+    """查看嵌入歌词（mode 8 入口）。"""
     if not os.path.isfile(file_path):
-        print(f"Error: File not found - {file_path}")
+        print(f"错误：文件未找到 - {file_path}")
         return
     ext = os.path.splitext(file_path)[1].lower()
     try:
@@ -5448,27 +5859,27 @@ def extract_lyrics(file_path: str) -> None:
         elif ext == ".flac":
             extract_flac_lyrics(file_path)
         else:
-            print(f"Unsupported file format: {ext} (only .mp3 and .flac supported)")
+            print(f"不支持的文件格式: {ext}（仅支持 .mp3 和 .flac）")
     except Exception as e:
-        print(f"Error reading lyrics: {e}")
+        print(f"读取歌词时发生错误: {e}")
 
 
-def extract_mp3_lyrics(file_path: str) -> None:
-    """View MP3 embedded lyrics (USLT / SYLT)."""
+def extract_mp3_lyrics(file_path):
+    """查看 MP3 内嵌歌词 (USLT / SYLT)。"""
     audio = MP3(file_path, ID3=ID3)
     if audio.tags is None:
-        print("This MP3 file has no ID3 tags.")
+        print("该 MP3 文件没有 ID3 标签。")
         return
 
     lyrics_found = False
     for tag in audio.tags.values():
         if isinstance(tag, USLT):
-            print("Found embedded unsynchronized lyrics (USLT):")
+            print("找到嵌入的非同步歌词（USLT）：")
             print(str(tag.text))
             lyrics_found = True
     for tag in audio.tags.values():
         if isinstance(tag, SYLT):
-            print("Found embedded synchronized lyrics (SYLT):")
+            print("找到嵌入的同步歌词（SYLT）：")
             try:
                 for text, timestamp in tag.text:
                     if isinstance(timestamp, str):
@@ -5485,22 +5896,22 @@ def extract_mp3_lyrics(file_path: str) -> None:
                     centis = millis // 10
                     print(f"[{minutes:02d}:{seconds:02d}.{centis:02d}] {text}")
             except Exception as parse_err:
-                print(f"  Error parsing SYLT lyrics: {parse_err}")
-                print(f"  Raw SYLT content: {tag.text}")
+                print(f"  解析 SYLT 歌词时出错: {parse_err}")
+                print(f"  原始 SYLT 内容: {tag.text}")
             lyrics_found = True
 
     if not lyrics_found:
-        print("No embedded lyrics found (USLT or SYLT frames).")
+        print("未找到嵌入的歌词（USLT 或 SYLT 帧）。")
 
 
-def extract_flac_lyrics(file_path: str) -> None:
-    """View FLAC embedded lyrics and all fields."""
+def extract_flac_lyrics(file_path):
+    """查看 FLAC 内嵌歌词与全部字段。"""
     audio = FLAC(file_path)
     if not audio:
-        print("Cannot read FLAC file or file is empty.")
+        print("无法读取 FLAC 文件或文件为空。")
         return
 
-    print("All FLAC fields and content:")
+    print("FLAC 文件包含的所有字段及其内容：")
     for key in sorted(audio.keys()):
         values = audio[key]
         if len(values) == 1:
@@ -5513,35 +5924,38 @@ def extract_flac_lyrics(file_path: str) -> None:
     print()
 
     lyric_fields = [
-        "LYRICS", "UNSYNCEDLYRICS", "SYNCHRONIZEDLYRICS",
-        "TEXT", "COMMENT", "DESCRIPTION",
+        "LYRICS",
+        "UNSYNCEDLYRICS",
+        "SYNCHRONIZEDLYRICS",
+        "TEXT",
+        "COMMENT",
+        "DESCRIPTION",
     ]
     lyrics_found = False
     for field in lyric_fields:
         if field in audio:
             values = audio[field]
             if values:
-                print(f"Found FLAC lyrics field '{field}':")
+                print(f"找到 FLAC 歌词字段 '{field}'：")
                 for line in values:
                     print(line)
                 lyrics_found = True
             else:
-                print(f"FLAC field '{field}' exists but content is empty.")
+                print(f"FLAC 中存在字段 '{field}'，但内容为空。")
 
     if not lyrics_found:
         print(
-            "No valid lyrics content found in FLAC file "
-            "(checked: LYRICS, UNSYNCEDLYRICS, SYNCHRONIZEDLYRICS, TEXT, COMMENT, DESCRIPTION)."
+            "未在 FLAC 文件中找到有效的歌词内容（检查了字段：LYRICS, UNSYNCEDLYRICS, SYNCHRONIZEDLYRICS, TEXT, COMMENT, DESCRIPTION）。"
         )
 
 
 # ============================================================================
-# Mode 9: MP3/FLAC Fuzzy Matching & Migration
+# mode 9: MP3/FLAC 模糊匹配与迁移
 # ============================================================================
 
 
 def normalize_for_comparison(name: str) -> str:
-    """Normalize filename for comparison (lowercase, underscores/hyphens -> space)."""
+    """归一化文件名用于比较（小写、下划线/连字符→空格）。"""
     name = name.lower().strip()
     name = re.sub(r"[_\-]+", " ", name)
     name = " ".join(name.split())
@@ -5549,7 +5963,7 @@ def normalize_for_comparison(name: str) -> str:
 
 
 def extract_flac_title(flac_filename: str) -> str:
-    """Extract title from FLAC filename (removes `` - [...]`` suffix)."""
+    """从 FLAC 文件名提取标题（去除 ` - [...` 部分）。"""
     stem = Path(flac_filename).stem
     match = re.split(r"\s*-\s*\[", stem, maxsplit=1)
     if len(match) >= 2:
@@ -5557,10 +5971,8 @@ def extract_flac_title(flac_filename: str) -> str:
     return stem.strip()
 
 
-def find_matching_tracks(
-    mp3_folder: str, flac_folder: str, similarity_threshold: float = 0.85
-) -> List[Tuple[str, str, float]]:
-    """Fuzzy-match MP3 and FLAC tracks between two directories."""
+def find_matching_tracks(mp3_folder, flac_folder, similarity_threshold=0.85):
+    """在 MP3 与 FLAC 目录间模糊匹配同名曲目。"""
     mp3_files = []
     flac_files = []
 
@@ -5575,7 +5987,7 @@ def find_matching_tracks(
             flac_files.append((norm_name, os.path.join(flac_folder, file)))
 
     matches = []
-    used_flac: set = set()
+    used_flac = set()
     for mp3_norm, mp3_path in mp3_files:
         best_match = None
         best_ratio = 0.0
@@ -5592,16 +6004,14 @@ def find_matching_tracks(
     return matches
 
 
-def perform_file_operations(
-    matched_pairs: List[Tuple[str, str, float]], target_flac_folder: str
-) -> None:
-    """Execute file operations: MP3 -> recycle bin, FLAC -> target folder."""
+def perform_file_operations(matched_pairs, target_flac_folder):
+    """执行文件操作：MP3 → 回收站，FLAC → 目标文件夹。"""
     os.makedirs(target_flac_folder, exist_ok=True)
     success_count = 0
     for mp3_path, flac_path, score in matched_pairs:
         try:
             send2trash(mp3_path)
-            print(f"MP3 moved to recycle bin: {os.path.basename(mp3_path)}")
+            print(f"已将 MP3 移至回收站: {os.path.basename(mp3_path)}")
             flac_filename = os.path.basename(flac_path)
             dest_path = os.path.join(target_flac_folder, flac_filename)
             counter = 1
@@ -5610,193 +6020,159 @@ def perform_file_operations(
                 dest_path = f"{base}_{counter}{ext}"
                 counter += 1
             os.rename(flac_path, dest_path)
-            print(f"FLAC moved to: {dest_path}")
+            print(f"已移动 FLAC 至: {dest_path}")
             success_count += 1
         except Exception as e:
             print(
-                f"Operation failed ({os.path.basename(mp3_path)} / {os.path.basename(flac_path)}): {e}"
+                f"操作失败 ({os.path.basename(mp3_path)} / {os.path.basename(flac_path)}): {e}"
             )
-    print(f"\nSuccessfully processed {success_count} file pair(s).")
+    print(f"\n成功处理 {success_count} 对文件。")
 
 
-def mp3_flac_match_and_migrate(
-    mp3_folder: str,
-    flac_folder: str,
-    target_flac_output_folder: str,
-    similarity_threshold: float = 0.5,
-) -> None:
-    """Mode 9 entry: fuzzy-match then confirm migration."""
+def MP3_FOLDER_Moveto_del_and_FLAC_FOLDER_Moveto_TARGET_FLAC_OUTPUT_FOLDER(
+    mp3_folder, flac_folder, target_flac_output_folder, similarity_threshold=0.5
+):
+    """mode 9 入口：模糊匹配后确认迁移。"""
     matched_pairs = find_matching_tracks(mp3_folder, flac_folder, similarity_threshold)
     print(
-        f"Found {len(matched_pairs)} fuzzy-matched music file pair(s) "
-        f"(similarity >= {similarity_threshold}):\n"
+        f"共找到 {len(matched_pairs)} 对模糊匹配的音乐文件（相似度 ≥ {similarity_threshold}）：\n"
     )
     for mp3_file, flac_file, score in matched_pairs:
         print(f"MP3 : {mp3_file}")
         print(f"FLAC: {flac_file}")
-        print(f"Similarity: {score:.3f}")
+        print(f"相似度: {score:.3f}")
         print("-" * 60)
 
     if not matched_pairs:
-        print("No matches found, nothing to do.")
-        sys.exit(0)
+        print("没有匹配项，无需操作。")
+        exit(0)
 
-    print("\nAbout to perform the following operations:")
-    print(f"  - Move {len(matched_pairs)} MP3 file(s) to Windows Recycle Bin")
-    print(f"  - Move corresponding FLAC file(s) to: {target_flac_output_folder}")
-    user_input = input("\nContinue? (enter y/Y to confirm, any other key to cancel): ").strip().lower()
+    print(f"\n即将执行以下操作：")
+    print(f"  - 将 {len(matched_pairs)} 个 MP3 文件移至 Windows 回收站")
+    print(f"  - 将对应的 FLAC 文件移动到：{target_flac_output_folder}")
+    user_input = input("\n是否继续？(输入 y/Y 确认，其他键取消): ").strip().lower()
     if user_input == "y":
-        print("\nStarting file operations...\n")
+        print("\n开始执行文件操作...\n")
         perform_file_operations(matched_pairs, target_flac_output_folder)
     else:
-        print("\nOperation cancelled by user.")
+        print("\n用户取消操作。")
 
 
 # ============================================================================
-# main() Entry Point
+# 主入口
 # ============================================================================
 
 
-def main() -> None:
-    """
-    Mode dispatch main entry point.
-
-    All configuration is read from the unified config (loaded via ``load_config()``).
-    Command-line arguments can override mode and basic settings.
-    """
-    parser = argparse.ArgumentParser(
-        description="Music File Processing Toolkit -- Lyric Recognition, Translation & Embedding Pipeline"
-    )
-    parser.add_argument(
-        "-c", "--config", type=str, default=None,
-        help="Path to YAML config file (default: config.yaml in script directory)"
-    )
-    parser.add_argument(
-        "-m", "--mode", type=int, default=None,
-        help="Operation mode (1-9). Overrides config file mode."
-    )
-    parser.add_argument(
-        "--base-dir", type=str, default=None,
-        help="Base music directory"
-    )
-    parser.add_argument(
-        "inputs", nargs="*", default=None,
-        help="Input files or directories (for modes 2, 7)"
-    )
-    args = parser.parse_args()
-
-    cfg = load_config(args.config)
-
-    if args.mode is not None:
-        cfg["mode"] = args.mode
+def main():
+    """模式分发主入口 —— 所有配置统一读取 CONFIG，不再在入口内重复定义。"""
+    cfg = CONFIG
     mode = cfg["mode"]
 
+    # ======================== 路径解析 ========================
     paths = cfg["paths"]
-    base_dir = paths.get("base_dir") or ""
+    base_dir = Path(paths["base_dir"])
+    download_dir = Path(paths["download_dir"])
+    models_dir = Path(paths["models_dir"])
 
-    if args.base_dir:
-        paths["base_dir"] = args.base_dir
-        base_dir = args.base_dir
+    work_dir = Path(paths["work_dir"]) if paths["work_dir"] else download_dir
+    work_filename = paths["work_filename"]
+    work_audio_format = paths["work_audio_format"]
 
-    # Mode settings
+    input_paths = [str(p) for p in paths["input_paths"]]
+
+    compare_dir1 = (
+        Path(paths["compare_dir1"])
+        if paths["compare_dir1"]
+        else base_dir / "音乐无损版"
+    )
+    compare_dir2 = (
+        Path(paths["compare_dir2"])
+        if paths["compare_dir2"]
+        else base_dir / "音乐无损版" / "audio_with_lyrics"
+    )
+
+    check_dir = (
+        Path(paths["check_dir"])
+        if paths["check_dir"]
+        else base_dir / "音乐补充（非无损）"
+    )
+
+    lyrics_file = (
+        Path(paths["lyrics_file"])
+        if paths["lyrics_file"]
+        else base_dir / "audio_with_romaji" / "梦与星海之间 - ['司南'].flac"
+    )
+
+    mp3_folder = (
+        Path(paths["mp3_folder"])
+        if paths["mp3_folder"]
+        else base_dir / "音乐补充（非无损）"
+    )
+    flac_folder = (
+        Path(paths["flac_folder"])
+        if paths["flac_folder"]
+        else base_dir / "音乐补充（非无损）_HQ"
+    )
+    flac_output_folder = (
+        Path(paths["flac_output_folder"])
+        if paths["flac_output_folder"]
+        else base_dir / "已匹配的无损音乐"
+    )
+    match_similarity_threshold = paths["match_similarity_threshold"]
+
+    # ======================== 模型配置 ========================
+    # 仅 mode 1/2/7 会用到 GPU / torch；其余模式是纯文件操作，不初始化 GPU。
+    if mode in (1, 2, 7):
+        setup_multi_gpu(cfg["gpu"])
+
     processing = cfg["processing"]
-    whisper_model_size = processing.get("whisper_model_size", "medium")
-    translation_mode = processing.get("translation_mode", "line_by_line")
-    local_model_dir = processing.get("local_model_dir")
-    vad_model_path = processing.get("vad_model_path")
-    force_reprocess = processing.get("force_reprocess_lyrics", False)
-    manual_language = processing.get("manual_language")
-    manual_is_instrumental = processing.get("manual_is_instrumental")
+    vad_model_path = processing["vad_model_path"]
+    local_model_dir = processing["local_model_dir"]
+    whisper_model_size = processing["whisper_model_size"]
+    translation_mode = processing["translation_mode"]
+    force_reprocess_lyrics = processing.get("force_reprocess_lyrics", False)
+    manual_language = processing.get("manual_language", None)
+    manual_is_instrumental = processing.get("manual_is_instrumental", None)
+    romaji_only = processing.get("romaji_only", False)
+    llm_api_config = cfg["api"]["llm"]
+    cover_config = cfg["cover"]
 
-    llm_api_config = cfg.get("api", {}).get("llm") if translation_mode == "llm" else None
-    cover_config = cfg.get("cover")
-    gpu_config = cfg.get("gpu")
-
-    if gpu_config:
-        setup_multi_gpu(gpu_config)
-
-    # Determine input paths
-    if args.inputs:
-        input_paths = list(args.inputs)
-    else:
-        input_paths = [str(p) for p in paths.get("input_paths", [])]
-
-    # Path helpers
-    def _resolve(config_path: Any, env_name: str, fallback: str = "") -> str:
-        val = config_path or os.environ.get(env_name, "")
-        return str(val) if val else fallback
-
-    work_dir = _resolve(
-        paths.get("work_dir"), "MUSIC_WORK_DIR",
-        paths.get("download_dir") or str(Path(base_dir) / "Downloads") if base_dir else ""
-    )
-    work_filename = paths.get("work_filename", "")
-    work_audio_format = paths.get("work_audio_format", "mp3")
-
-    compare_dir1 = _resolve(paths.get("compare_dir1"), "", str(Path(base_dir) / "音乐无损版") if base_dir else "")
-    compare_dir2 = _resolve(paths.get("compare_dir2"), "", str(Path(base_dir) / "音乐无损版" / "audio_with_lyrics") if base_dir else "")
-
-    check_dir = _resolve(
-        paths.get("check_dir"), "MUSIC_CHECK_DIR",
-        str(Path(base_dir) / "音乐补充（非无损）") if base_dir else ""
-    )
-
-    lyrics_file = paths.get("lyrics_file") or (
-        str(Path(base_dir) / "audio_with_romaji" / "梦与星海之间 - ['司南'].flac") if base_dir else ""
-    )
-
-    mp3_folder = _resolve(
-        paths.get("mp3_folder"), "",
-        str(Path(base_dir) / "音乐补充（非无损）") if base_dir else ""
-    )
-    flac_folder = _resolve(
-        paths.get("flac_folder"), "",
-        str(Path(base_dir) / "音乐补充（非无损）_HQ") if base_dir else ""
-    )
-    flac_output_folder = _resolve(
-        paths.get("flac_output_folder"), "",
-        str(Path(base_dir) / "已匹配的无损音乐") if base_dir else ""
-    )
-    match_similarity_threshold = paths.get("match_similarity_threshold", 0.5)
-
-    # ======================== Mode Dispatch ========================
+    # ======================== 模式分发 ========================
     if mode == 1:
-        mp4_to_mp3(work_dir, work_filename)
+        mp4_to_mp3(diction=str(work_dir), file=work_filename)
     elif mode == 2:
         process_files_and_folders(
             input_paths=input_paths,
             whisper_model_size=whisper_model_size,
             local_model_dir=local_model_dir,
             translation_mode=translation_mode,
-            vad_model_path=vad_model_path,
+            vad_model_path=None,
             llm_api_config=llm_api_config,
             cover_config=cover_config,
-            force_reprocess=force_reprocess,
+            force_reprocess=force_reprocess_lyrics,
             manual_language=manual_language,
             manual_is_instrumental=manual_is_instrumental,
+            romaji_only=romaji_only,
         )
     elif mode == 3:
-        verify_file(work_dir, work_filename, work_audio_format)
+        verify_file(diction=str(work_dir), file=work_filename, format=work_audio_format)
     elif mode == 4:
-        add_sound_and_view(work_dir, work_filename)
+        add_sound_and_view(diction=str(work_dir), file=work_filename)
     elif mode == 5:
-        compare_directories_and_analyze(dir1=compare_dir1, dir2=compare_dir2)
+        compare_directories_and_analyze(dir1=str(compare_dir1), dir2=str(compare_dir2))
     elif mode == 6:
-        check_music_files_comprehensive(check_dir)
+        check_music_files_comprehensive(str(check_dir))
     elif mode == 7:
         process_files_and_folders_romaji(input_paths=input_paths)
     elif mode == 8:
-        extract_lyrics(lyrics_file)
+        extract_lyrics(str(lyrics_file))
     elif mode == 9:
-        mp3_flac_match_and_migrate(
-            mp3_folder=mp3_folder,
-            flac_folder=flac_folder,
-            target_flac_output_folder=flac_output_folder,
+        MP3_FOLDER_Moveto_del_and_FLAC_FOLDER_Moveto_TARGET_FLAC_OUTPUT_FOLDER(
+            mp3_folder=str(mp3_folder),
+            flac_folder=str(flac_folder),
+            target_flac_output_folder=str(flac_output_folder),
             similarity_threshold=match_similarity_threshold,
         )
-    else:
-        print(f"Error: Unknown mode {mode}. Valid modes are 1-9.")
-        sys.exit(1)
 
 
 if __name__ == "__main__":
