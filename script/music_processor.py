@@ -116,6 +116,7 @@ def _get_demucs_api():
         _demucs_api = None
     return _demucs_api
 
+
 # ============================================================================
 # 日志
 # ============================================================================
@@ -691,9 +692,7 @@ def check_and_process_existing_lyrics(
             if field in tags:
                 lyrics_data = []
                 for raw in tags[field]:
-                    lyrics_data.extend(
-                        _parse_synced_with_continuations(str(raw))
-                    )
+                    lyrics_data.extend(_parse_synced_with_continuations(str(raw)))
                 if lyrics_data:
                     lyrics_data.sort(key=lambda x: x[0])
                     logger.info("检测到 FLAC 同步歌词")
@@ -2237,9 +2236,24 @@ def check_output_file_complete(audio_path):
 
 
 _METADATA_START = (
-    "作词作曲", "作詞作曲", "词曲", "詞曲", "作词", "作詞", "作曲",
-    "编曲", "編曲", "演唱", "歌手", "制作人", "製作人", "混音师", "混音師",
-    "混音工程师", "混音工程師", "混音",
+    "作词作曲",
+    "作詞作曲",
+    "词曲",
+    "詞曲",
+    "作词",
+    "作詞",
+    "作曲",
+    "编曲",
+    "編曲",
+    "演唱",
+    "歌手",
+    "制作人",
+    "製作人",
+    "混音师",
+    "混音師",
+    "混音工程师",
+    "混音工程師",
+    "混音",
 )
 
 
@@ -2258,7 +2272,7 @@ def _is_metadata_line(text):
         if t.startswith(kw):
             # 元数据关键字后应紧跟分隔符（:：∶・/空格等）而非普通歌词文字，
             # 避免 "歌手舞" 这种极端情况误判（实际歌词很少见，但保守处理）
-            rest = t[len(kw):]
+            rest = t[len(kw) :]
             if not rest:
                 return True
             # 冒号类、顿号类、斜杠、空格、全角空格等分隔符
@@ -2328,11 +2342,20 @@ def _extract_translation_map_from_flac_unsynced(raw_text):
 
     trans_map = {}
 
-    double_section_markers = ("原歌词", "原歌詞", "原文", "日本語", "日文",
-                              "翻译", "翻譯", "译文", "譯文", "中文")
+    double_section_markers = (
+        "原歌词",
+        "原歌詞",
+        "原文",
+        "日本語",
+        "日文",
+        "翻译",
+        "翻譯",
+        "译文",
+        "譯文",
+        "中文",
+    )
     has_double_marker = any(
-        any(m in line for m in double_section_markers)
-        for line in raw_text.splitlines()
+        any(m in line for m in double_section_markers) for line in raw_text.splitlines()
     )
     if has_double_marker:
         section = None
@@ -2400,11 +2423,20 @@ def _parse_flac_unsynced_lyrics(raw_text):
         return []
 
     # 先判断是否存在明确的双段标记，有 → 走老分支
-    double_section_markers = ("原歌词", "原歌詞", "原文", "日本語", "日文",
-                              "翻译", "翻譯", "译文", "譯文", "中文")
+    double_section_markers = (
+        "原歌词",
+        "原歌詞",
+        "原文",
+        "日本語",
+        "日文",
+        "翻译",
+        "翻譯",
+        "译文",
+        "譯文",
+        "中文",
+    )
     has_double_marker = any(
-        any(m in line for m in double_section_markers)
-        for line in raw_text.splitlines()
+        any(m in line for m in double_section_markers) for line in raw_text.splitlines()
     )
     if has_double_marker:
         orig = []
@@ -2509,9 +2541,7 @@ def process_existing_lyrics_romaji_only(audio_path):
                 if parsed:
                     # 过滤元数据行（作词/作曲/制作人等），避免被误加罗马音或参与译文配对
                     parsed = [
-                        (ts, txt)
-                        for ts, txt in parsed
-                        if not _is_metadata_line(txt)
+                        (ts, txt) for ts, txt in parsed if not _is_metadata_line(txt)
                     ]
                     parsed.sort(key=lambda x: x[0])
                     lyrics_data = parsed
@@ -2528,9 +2558,7 @@ def process_existing_lyrics_romaji_only(audio_path):
                     unsynced = tags[field][0]
                     break
             if unsynced:
-                trans_map = _extract_translation_map_from_flac_unsynced(
-                    str(unsynced)
-                )
+                trans_map = _extract_translation_map_from_flac_unsynced(str(unsynced))
                 if trans_map:
                     # 原文与译文时间戳可能错位，用容差配对
                     paired = _pair_by_timestamp_tolerance(
@@ -4911,7 +4939,13 @@ def _transcription_quality_score(t):
     n_seg = len(segs)
     chars = len(text)
 
-    hallucination_terms = ("ご視聴ありがとうございました", "歌词", "歌詞", "lyrics", "♪")
+    hallucination_terms = (
+        "ご視聴ありがとうございました",
+        "歌词",
+        "歌詞",
+        "lyrics",
+        "♪",
+    )
     halluc_segs = sum(
         1 for s in segs if any(h in (s.get("text") or "") for h in hallucination_terms)
     )
@@ -4952,9 +4986,7 @@ def _dump_transcription_comparison(audio_path, local, remote, info):
                 st = s.get("start", 0)
                 mm = int(st // 60)
                 ss = st - mm * 60
-                lines.append(
-                    f"[{mm:02d}:{ss:06.3f}] {s.get('text', '').strip()}"
-                )
+                lines.append(f"[{mm:02d}:{ss:06.3f}] {s.get('text', '').strip()}")
             return lines
 
         local_segs = _fmt_segs(local)
@@ -4964,9 +4996,11 @@ def _dump_transcription_comparison(audio_path, local, remote, info):
         with open(path, "w", encoding="utf-8") as f:
             f.write("=" * 78 + "\n")
             f.write(f"转录对比: {name}\n")
-            f.write(f"winner={info.get('winner')}  "
-                    f"local_chars={info.get('local_chars')}  "
-                    f"groq_chars={info.get('groq_chars')}\n")
+            f.write(
+                f"winner={info.get('winner')}  "
+                f"local_chars={info.get('local_chars')}  "
+                f"groq_chars={info.get('groq_chars')}\n"
+            )
             f.write("=" * 78 + "\n")
             f.write(f"{'LOCAL (large-v3)':<38} | GROQ (large-v3-turbo)\n")
             f.write("-" * 78 + "\n")
@@ -5029,7 +5063,9 @@ def _merge_segments_by_time(segments, max_gap=3.0):
     return rows
 
 
-def _fuse_with_llm(local, remote, llm_api_config, detected_lang, filename=None, artist=None):
+def _fuse_with_llm(
+    local, remote, llm_api_config, detected_lang, filename=None, artist=None
+):
     """用 LLM 融合 local 与 groq 两份转录，逐句选优并纠错。
 
     输出与本地 transcription 结构一致（含 start/end/text 的 segments），
@@ -5048,7 +5084,9 @@ def _fuse_with_llm(local, remote, llm_api_config, detected_lang, filename=None, 
         logger.warning("LLM 融合缺少 model/api_key，跳过融合")
         return local
 
-    rows = _merge_segments_by_time({"local": local["segments"], "groq": remote["segments"]})
+    rows = _merge_segments_by_time(
+        {"local": local["segments"], "groq": remote["segments"]}
+    )
 
     # 构造给 LLM 的并排文本（带行号，便于逐行输出）
     lines = []
@@ -5074,7 +5112,7 @@ def _fuse_with_llm(local, remote, llm_api_config, detected_lang, filename=None, 
         "1. 逐行对照 A、B 两份，判断哪份正确，或综合两者纠正错词（如把错的片假名/错字改回正确假名、补回缺失助词、纠正误识别的外来语/专有名词）。\n"
         "2. 保持歌词原有的句读与语气，不意译、不增删歌词含义，只修正「识别错误」。\n"
         "3. 若提供了歌曲文件名/歌手，参考它们判断专有名词（歌名梗、角色名、品牌名等）的正确写法。\n"
-        "4. 输出格式严格为 JSON 数组，每个元素 `{\"line\": <行号>, \"text\": <纠正后的原文>}`，行号与输入一一对应，绝不遗漏、绝不新增。\n"
+        '4. 输出格式严格为 JSON 数组，每个元素 `{"line": <行号>, "text": <纠正后的原文>}`，行号与输入一一对应，绝不遗漏、绝不新增。\n'
         "5. 不要输出任何解释或额外文字，只输出 JSON。\n"
         f"语言: {detected_lang or 'auto'}\n"
         f"输入：\n{side_by_side}"
@@ -5113,9 +5151,7 @@ def _fuse_with_llm(local, remote, llm_api_config, detected_lang, filename=None, 
             text = corrected.get(i + 1) or lt or gt
             if not text.strip():
                 continue
-            merged_segments.append(
-                {"start": ls, "end": le, "text": text.strip()}
-            )
+            merged_segments.append({"start": ls, "end": le, "text": text.strip()})
         return {
             "text": " ".join(s["text"] for s in merged_segments),
             "segments": merged_segments,
@@ -5302,9 +5338,7 @@ def transcribe_dual_thread(
     # ★ LLM 融合纠错（主流程）：把 local 与 groq 两份转录逐句交给 LLM 选优+纠错，
     #   产出最准的日语原文，时间戳沿用 local（保证同步歌词时间轴）。
     #   这是最终目标（得到准确歌词），而非选边站；仅当 llm_api_config 可用时启用。
-    enable_fusion = bool(
-        (whisper_api_config or {}).get("enable_fusion", False)
-    )
+    enable_fusion = bool((whisper_api_config or {}).get("enable_fusion", False))
     if enable_fusion and llm_api_config:
         info = _pick_best_transcription(local, remote)[1]
         info["groq_error"] = None

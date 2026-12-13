@@ -165,6 +165,8 @@ export function startServer(): Promise<number> {
                     });
 
                     const stream = fs.createReadStream(filePath, { start, end });
+                    stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+                    res.on('close', () => stream.destroy());
                     stream.pipe(res);
                 } else {
                     res.writeHead(200, {
@@ -176,6 +178,8 @@ export function startServer(): Promise<number> {
                     });
 
                     const stream = fs.createReadStream(filePath);
+                    stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+                    res.on('close', () => stream.destroy());
                     stream.pipe(res);
                 }
             } catch {
